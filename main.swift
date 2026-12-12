@@ -241,61 +241,73 @@ final class Model: ObservableObject {
         architecture = "arm64"
         #endif
 
+        let appReport: [String: Any] = [
+            "name": appDisplayName,
+            "buildVariant": isTestBuild ? "test-isolated" : "production",
+            "version": appVersion,
+            "sourceVersion": sourceVersion,
+            "launchedAt": ISO8601DateFormatter().string(from: appLaunchDate),
+            "appUptimeSeconds": max(0, Date().timeIntervalSince(appLaunchDate)),
+            "systemUptimeSeconds": ProcessInfo.processInfo.systemUptime
+        ]
+
+        let systemReport: [String: Any] = [
+            "macOS": ProcessInfo.processInfo.operatingSystemVersionString,
+            "macOSBuild": (sysctlString("kern.osversion") as Any?) ?? NSNull(),
+            "modelIdentifier": (sysctlString("hw.model") as Any?) ?? NSNull(),
+            "cpuModel": (sysctlString("machdep.cpu.brand_string") as Any?) ?? NSNull(),
+            "logicalCPUCount": ProcessInfo.processInfo.processorCount,
+            "architecture": architecture
+        ]
+
+        let latestCommandReport: [String: Any] = [
+            "timestamp": command?.time as Any? ?? NSNull(),
+            "ageSeconds": commandAge as Any? ?? NSNull(),
+            "freshWithin10Seconds": commandAge.map { $0 >= 0 && $0 < 10 } ?? false,
+            "requestedRPM": command?.rpm as Any? ?? NSNull()
+        ]
+
+        let telemetryReport: [String: Any] = [
+            "source": "AppleSMC direct key reads",
+            "smcConnection": "available",
+            "helperExecutablePresent": FileManager.default.fileExists(atPath: helperPath),
+            "launchDaemonPlistPresent": FileManager.default.fileExists(atPath: daemonPlistPath),
+            "helperLabel": helperLabel,
+            "isolatedTestBuild": isTestBuild,
+            "commandFilePresent": FileManager.default.fileExists(atPath: commandPath),
+            "latestCommand": latestCommandReport,
+            "lastRefreshAt": lastRefreshAt == Date.distantPast
+                ? (NSNull() as Any) : (ISO8601DateFormatter().string(from: lastRefreshAt) as Any),
+            "cpuMaxFromTCKeysCelsius": cpuMax > 0 ? (cpuMax as Any) : (NSNull() as Any),
+            "temperaturesCelsius": temperatureRows,
+            "fanCountFromSMC": smc.read("FNum").map { $0 as Any } ?? NSNull(),
+            "fans": fanRows,
+            "smcKeyReadStatus": keyStates,
+            "unreadableSMCKeys": missingKeys
+        ]
+
+        let controlReport: [String: Any] = [
+            "settings": settingRows,
+            "lastIndependentVerification": check.isEmpty ? (NSNull() as Any) : (check as Any)
+        ]
+
+        let privacyReport: [String: Any] = [
+            "hostnameIncluded": false,
+            "serialNumbersIncluded": false,
+            "userPathsIncluded": false,
+            "credentialsIncluded": false,
+            "independentPowermetricsNotAutomaticallyCollected": true
+        ]
+
         let report: [String: Any] = [
             "schemaVersion": 2,
             "generatedAt": ISO8601DateFormatter().string(from: Date()),
-            "app": [
-                "name": appDisplayName,
-                "buildVariant": isTestBuild ? "test-isolated" : "production",
-                "version": appVersion,
-                "sourceVersion": sourceVersion,
-                "launchedAt": ISO8601DateFormatter().string(from: appLaunchDate),
-                "appUptimeSeconds": max(0, Date().timeIntervalSince(appLaunchDate)),
-                "systemUptimeSeconds": ProcessInfo.processInfo.systemUptime
-            ],
-            "system": [
-                "macOS": ProcessInfo.processInfo.operatingSystemVersionString,
-                "macOSBuild": (sysctlString("kern.osversion") as Any?) ?? NSNull(),
-                "modelIdentifier": (sysctlString("hw.model") as Any?) ?? NSNull(),
-                "cpuModel": (sysctlString("machdep.cpu.brand_string") as Any?) ?? NSNull(),
-                "logicalCPUCount": ProcessInfo.processInfo.processorCount,
-                "architecture": architecture
-            ],
-            "telemetry": [
-                "source": "AppleSMC direct key reads",
-                "smcConnection": "available",
-                "helperExecutablePresent": FileManager.default.fileExists(atPath: helperPath),
-                "launchDaemonPlistPresent": FileManager.default.fileExists(atPath: daemonPlistPath),
-                "helperLabel": helperLabel,
-                "isolatedTestBuild": isTestBuild,
-                "commandFilePresent": FileManager.default.fileExists(atPath: commandPath),
-                "latestCommand": [
-                    "timestamp": command?.time as Any? ?? NSNull(),
-                    "ageSeconds": commandAge as Any? ?? NSNull(),
-                    "freshWithin10Seconds": commandAge.map { $0 >= 0 && $0 < 10 } ?? false,
-                    "requestedRPM": command?.rpm as Any? ?? NSNull()
-                ],
-                "lastRefreshAt": lastRefreshAt == Date.distantPast
-                    ? (NSNull() as Any) : (ISO8601DateFormatter().string(from: lastRefreshAt) as Any),
-                "cpuMaxFromTCKeysCelsius": cpuMax > 0 ? (cpuMax as Any) : (NSNull() as Any),
-                "temperaturesCelsius": temperatureRows,
-                "fanCountFromSMC": smc.read("FNum").map { $0 as Any } ?? NSNull(),
-                "fans": fanRows,
-                "smcKeyReadStatus": keyStates,
-                "unreadableSMCKeys": missingKeys
-            ],
-            "control": [
-                "settings": settingRows,
-                "lastIndependentVerification": check.isEmpty ? (NSNull() as Any) : (check as Any)
-            ],
+            "app": appReport,
+            "system": systemReport,
+            "telemetry": telemetryReport,
+            "control": controlReport,
             "diagnosticEvents": diagnosticEvents,
-            "privacy": [
-                "hostnameIncluded": false,
-                "serialNumbersIncluded": false,
-                "userPathsIncluded": false,
-                "credentialsIncluded": false,
-                "independentPowermetricsNotAutomaticallyCollected": true
-            ]
+            "privacy": privacyReport
         ]
 
         guard JSONSerialization.isValidJSONObject(report) else {
