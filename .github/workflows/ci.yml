@@ -1,6 +1,17 @@
 name: FanControl build checks
 
 on:
+  push:
+    branches:
+      - feature/fancontrol-foundation-v1.4
+    paths:
+      - main.swift
+      - FanControlCore.swift
+      - Diagnostics.swift
+      - Tests/**
+      - build.sh
+      - version.txt
+      - .github/workflows/**
   pull_request:
     paths:
       - main.swift
