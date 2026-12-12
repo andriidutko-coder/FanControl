@@ -347,7 +347,7 @@ func setLogin(_ on: Bool) {
     plist.write(to: agentURL, atomically: true)
 }
 
-let sourceVersion = "1.2"
+let sourceVersion = "1.3"
 let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? sourceVersion
 
 private struct GitHubRelease: Decodable {
@@ -521,14 +521,23 @@ final class Updater: ObservableObject {
                     self.busy = false
                     if process.terminationStatus == 0 {
                         self.status = "Версію \(version) встановлено. Перезапускаю FanControl…"
+                        // Launch a detached relauncher that waits until this process has fully exited.
+                        // This avoids the single-instance guard rejecting the new app while the old one is alive.
+                        let oldPID = ProcessInfo.processInfo.processIdentifier
                         let relaunch = Process()
-                        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-                        relaunch.arguments = ["-c", "sleep 2; /usr/bin/open -a /Applications/FanControl.app"]
+                        relaunch.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+                        relaunch.arguments = [
+                            "/bin/sh", "-c",
+                            "old_pid=\"$1\"; app_path=\"$2\"; while /bin/kill -0 \"$old_pid\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$app_path\"",
+                            "FanControl-relauncher", String(oldPID), "/Applications/FanControl.app"
+                        ]
+                        relaunch.standardOutput = FileHandle.nullDevice
+                        relaunch.standardError = FileHandle.nullDevice
                         do {
                             try relaunch.run()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
+                            NSApp.terminate(nil)
                         } catch {
-                            self.status = "Оновлення встановлено. Відкрий FanControl з теки Програми."
+                            self.status = "Оновлення встановлено, але автоматичний перезапуск не запустився. Відкрий FanControl з теки Програми."
                         }
                     } else {
                         self.status = detail.isEmpty
