@@ -150,7 +150,9 @@ final class Model: ObservableObject {
 
     func makeDiagnosticReportData() throws -> Data {
         let sensorKeys = sensors.map { $0.0 }.filter { $0 != "CPU" }
-        let fanKeys = fans.flatMap { ["F\($0.id)Ac", "F\($0.id)Mn", "F\($0.id)Mx"] }
+        let fanKeys = fans.flatMap {
+            ["F\($0.id)Ac", "F\($0.id)Mn", "F\($0.id)Mx", "F\($0.id)Tg", "F\($0.id)Md"]
+        } + ["FS! "]
         let allKeys = Array(Set(["FNum"] + sensorKeys + fanKeys)).sorted()
         let keyStates: [[String: Any]] = allKeys.map { key in
             let value = smc.read(key)
@@ -168,6 +170,8 @@ final class Model: ObservableObject {
                 "minimumRPM": fan.limitsValid ? (fan.min as Any) : (NSNull() as Any),
                 "maximumRPM": fan.limitsValid ? (fan.max as Any) : (NSNull() as Any),
                 "targetRPM": fan.target > 0 ? (fan.target as Any) : (NSNull() as Any),
+                "hardwareTargetRPM": smc.read("F\(fan.id)Tg").map { $0 as Any } ?? NSNull(),
+                "hardwareMode": smc.read("F\(fan.id)Md").map { $0 as Any } ?? NSNull(),
                 "actualValid": fan.actualValid,
                 "limitsValid": fan.limitsValid
             ]
@@ -214,6 +218,9 @@ final class Model: ObservableObject {
             "telemetry": [
                 "source": "AppleSMC direct key reads",
                 "smcConnection": "available",
+                "systemHelperInstalled": FileManager.default.fileExists(atPath: "/Library/PrivilegedHelperTools/local.fancontrol.helper"),
+                "launchDaemonPlistPresent": FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/local.fancontrol.helper.plist"),
+                "commandFilePresent": FileManager.default.fileExists(atPath: commandPath),
                 "lastRefreshAt": lastRefreshAt == Date.distantPast
                     ? (NSNull() as Any) : (ISO8601DateFormatter().string(from: lastRefreshAt) as Any),
                 "cpuMaxFromTCKeysCelsius": cpuMax > 0 ? (cpuMax as Any) : (NSNull() as Any),
