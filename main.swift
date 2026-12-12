@@ -820,25 +820,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 func runDaemon() -> Never {
     guard let smc = SMC() else { exit(1) }
     let count = Int(smc.read("FNum") ?? 0)
-    var forced = false
     func set(_ rpm: [Double]) {
         for i in 0..<count {
-            let v = i < rpm.count ? rpm[i] : 0
-            if v > 0, let lo = smc.read("F\(i)Mn"), let hi = smc.read("F\(i)Mx") {
-                if smc.read("F\(i)Md") != nil { smc.write("F\(i)Md", 1) }
-                else { smc.write("FS! ", Double(Int(smc.read("FS! ") ?? 0) | 1 << i)) }
-                smc.write("F\(i)Tg", min(max(v, lo), hi)); forced = true
-            } else if forced {
-                if smc.read("F\(i)Md") != nil { smc.write("F\(i)Md", 0) }
-                else { smc.write("FS! ", Double(Int(smc.read("FS! ") ?? 0) & ~(1 << i))) }
+            let value = i < rpm.count ? rpm[i] : 0
+            if value.isFinite, value > 0,
+               let minimum = smc.read("F\(i)Mn"),
+               let maximum = smc.read("F\(i)Mx"),
+               minimum.isFinite, maximum.isFinite, maximum >= minimum {
+                if smc.read("F\(i)Md") != nil {
+                    smc.write("F\(i)Md", 1)
+                } else if let state = smc.read("FS! ") {
+                    smc.write("FS! ", Double(Int(state) | (1 << i)))
+                }
+                smc.write("F\(i)Tg", min(max(value, minimum), maximum))
+            } else {
+                // Always clear forced mode, even after a daemon restart when local state is unknown.
+                if smc.read("F\(i)Md") != nil {
+                    smc.write("F\(i)Md", 0)
+                } else if let state = smc.read("FS! ") {
+                    smc.write("FS! ", Double(Int(state) & ~(1 << i)))
+                }
             }
         }
-        if !rpm.contains(where: { $0 > 0 }) { forced = false }
     }
     signal(SIGTERM, SIG_IGN)
     let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     term.setEventHandler { set([]); exit(0) }
     term.resume()
+    // A restarted helper cannot trust its previous in-memory forced-mode state.
+    set([])
     let timer = Timer(timeInterval: 1, repeats: true) { _ in
         let cpuReadings = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
             .compactMap { smc.read($0) }
