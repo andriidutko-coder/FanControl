@@ -1,7 +1,28 @@
 #!/bin/bash
-# Створює FanControl.app поруч із main.swift
+# Створює production або ізольовану тестову збірку FanControl.
 set -euo pipefail
 cd "$(dirname "$0")"
+TEST_BUILD=0
+if [ "${1:-}" = "--test-package" ]; then TEST_BUILD=1; fi
+if [ "$TEST_BUILD" -eq 1 ]; then
+  APP="FanControl-Test.app"
+  APP_DISPLAY_NAME="FanControl Test"
+  BUNDLE_ID="local.fancontrol.test"
+  SUPPORT_DIR="/Library/Application Support/FanControl-Test"
+  HELPER="/Library/PrivilegedHelperTools/local.fancontrol.test.helper"
+  DAEMON_PLIST="/Library/LaunchDaemons/local.fancontrol.test.helper.plist"
+  HELPER_LABEL="local.fancontrol.test.helper"
+  APP_DST="/Applications/FanControl-Test.app"
+else
+  APP="FanControl.app"
+  APP_DISPLAY_NAME="FanControl"
+  BUNDLE_ID="local.fancontrol"
+  SUPPORT_DIR="/Library/Application Support/FanControl"
+  HELPER="/Library/PrivilegedHelperTools/local.fancontrol.helper"
+  DAEMON_PLIST="/Library/LaunchDaemons/local.fancontrol.helper.plist"
+  HELPER_LABEL="local.fancontrol.helper"
+  APP_DST="/Applications/FanControl.app"
+fi
 SOURCE_VERSION="$(awk -F'"' '/^let sourceVersion = / { print $2; exit }' main.swift)"
 if [ -f version.txt ]; then
   VERSION="$(tr -d '[:space:]' < version.txt)"
@@ -12,13 +33,17 @@ fi
 if ! [[ "$VERSION" =~ ^[0-9]+([.][0-9]+){1,3}$ ]] || [ "$VERSION" != "$SOURCE_VERSION" ]; then
   echo "Версії у main.swift та version.txt не збігаються або некоректні: $VERSION / $SOURCE_VERSION"; exit 1
 fi
-APP=FanControl.app
 rm -rf "$APP"
 if ! xcrun --find swiftc >/dev/null 2>&1; then
   echo "Немає інструментів Apple. Виконайте: xcode-select --install"; exit 1
 fi
 echo "Компіляція, зачекайте..."
-if ! xcrun swiftc -O FanControlCore.swift Diagnostics.swift main.swift -o FanControl.bin > build-log.txt 2>&1; then
+if [ "$TEST_BUILD" -eq 1 ]; then
+  COMPILE=(-D FANCONTROL_TESTING)
+else
+  COMPILE=()
+fi
+if ! xcrun swiftc -O "${COMPILE[@]}" FanControlCore.swift Diagnostics.swift main.swift -o FanControl.bin > build-log.txt 2>&1; then
   echo "ПОМИЛКА КОМПІЛЯЦІЇ. Апку не створено. Надішліть цей текст:"
   grep -A3 "error:" build-log.txt | head -40
   exit 1
@@ -29,9 +54,9 @@ cat > "$APP/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>FanControl</string>
-<key>CFBundleIdentifier</key><string>local.fancontrol</string>
+<key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
-<key>CFBundleName</key><string>FanControl</string>
+<key>CFBundleName</key><string>$APP_DISPLAY_NAME</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleVersion</key><string>$VERSION</string>
@@ -47,10 +72,13 @@ set -Eeuo pipefail
 ARCHIVE="$1"
 EXPECTED_DIGEST="$2"
 VERSION="$3"
-BASE="/Library/Application Support/FanControl"
-APP_DST="/Applications/FanControl.app"
-HELPER="/Library/PrivilegedHelperTools/local.fancontrol.helper"
-DAEMON_PLIST="/Library/LaunchDaemons/local.fancontrol.helper.plist"
+BASE="__SUPPORT_DIR__"
+APP_DST="__APP_DST__"
+HELPER="__HELPER_PATH__"
+DAEMON_PLIST="__DAEMON_PLIST__"
+HELPER_LABEL="__HELPER_LABEL__"
+APP_BUNDLE_NAME="__APP_BUNDLE_NAME__"
+APP_DISPLAY_NAME="__APP_DISPLAY_NAME__"
 mkdir -p "$BASE/Backups"
 STAGE="$(mktemp -d "$BASE/.update.XXXXXX")"
 chmod 700 "$STAGE"
@@ -71,7 +99,7 @@ rollback() {
       mv "$BACKUP/FanControl.app" "$APP_DST"
     fi
     if [ "$NEW_HELPER" -eq 1 ]; then rm -f "$HELPER"; fi
-    if [ "$HAD_HELPER" -eq 1 ] && [ -f "$BACKUP/local.fancontrol.helper" ]; then
+    if [ "$HAD_HELPER" -eq 1 ] && [ -f "$BACKUP/$(basename "$HELPER")" ]; then
       cp "$BACKUP/local.fancontrol.helper" "$HELPER"
       chown root:wheel "$HELPER"; chmod 755 "$HELPER"
     fi
@@ -91,7 +119,7 @@ if [ "$ACTUAL_DIGEST" != "$EXPECTED_DIGEST" ]; then
   echo "SHA-256 не збігається" >&2; false
 fi
 ditto -x -k "$STAGE/update.zip" "$STAGE"
-SOURCE_APP="$STAGE/FanControl.app"
+SOURCE_APP="$STAGE/$APP_BUNDLE_NAME"
 if [ ! -x "$SOURCE_APP/Contents/MacOS/FanControl" ]; then
   echo "У ZIP немає FanControl.app" >&2; false
 fi
@@ -118,7 +146,7 @@ NEW_HELPER=1
 cat > "$DAEMON_PLIST" << DAEMON
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>Label</key><string>local.fancontrol.helper</string>
+<key>Label</key><string>$HELPER_LABEL</string>
 <key>ProgramArguments</key><array><string>$HELPER</string><string>--daemon</string></array>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 </dict></plist>
@@ -126,11 +154,20 @@ DAEMON
 chown root:wheel "$DAEMON_PLIST"; chmod 644 "$DAEMON_PLIST"
 launchctl bootstrap system "$DAEMON_PLIST"
 sleep 1
-launchctl print system/local.fancontrol.helper >/dev/null
+launchctl print "system/$HELPER_LABEL" >/dev/null
 trap - ERR
 rm -rf "$STAGE"
-echo "FanControl $VERSION встановлено успішно."
+echo "$APP_DISPLAY_NAME $VERSION встановлено успішно."
 INSTALLER
+sed -i '' \
+  -e "s|__SUPPORT_DIR__|$SUPPORT_DIR|g" \
+  -e "s|__APP_DST__|$APP_DST|g" \
+  -e "s|__HELPER_PATH__|$HELPER|g" \
+  -e "s|__DAEMON_PLIST__|$DAEMON_PLIST|g" \
+  -e "s|__HELPER_LABEL__|$HELPER_LABEL|g" \
+  -e "s|__APP_BUNDLE_NAME__|$APP|g" \
+  -e "s|__APP_DISPLAY_NAME__|$APP_DISPLAY_NAME|g" \
+  "$APP/Contents/Resources/privileged-install.sh"
 chmod 755 "$APP/Contents/Resources/privileged-install.sh"
 "$APP/Contents/MacOS/FanControl" --icon AppIcon.iconset
 iconutil -c icns AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
@@ -139,11 +176,11 @@ xattr -cr "$APP"
 codesign --force -s - "$APP"
 codesign --verify --strict "$APP"
 
-if [ "${1:-}" = "--package" ]; then
-  ZIP="FanControl-macOS-Intel.zip"
+if [ "$TEST_BUILD" -eq 1 ] || [ "${1:-}" = "--package" ]; then
+  if [ "$TEST_BUILD" -eq 1 ]; then ZIP="FanControl-macOS-Intel-Test.zip"; else ZIP="FanControl-macOS-Intel.zip"; fi
   rm -f "$ZIP"
   ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
-  echo "Пакет оновлення створено: $ZIP"
+  echo "Пакет створено: $ZIP"
   exit 0
 fi
 
@@ -160,19 +197,18 @@ ASK
 fi
 
 echo "Встановлення (потрібне підтвердження адміністратора)..."
-HELPER=/Library/PrivilegedHelperTools/local.fancontrol.helper
-PLIST=/Library/LaunchDaemons/local.fancontrol.helper.plist
+PLIST="$DAEMON_PLIST"
 if [ -n "${NEED_AUTH:-}" ]; then sudo -v; fi
 pkill -x FanControl || true
 sudo launchctl bootout system "$PLIST" 2>/dev/null || true
-sudo mkdir -p /Library/PrivilegedHelperTools "/Library/Application Support/FanControl"
-sudo chown "$(id -un)" "/Library/Application Support/FanControl"
+sudo mkdir -p /Library/PrivilegedHelperTools "$SUPPORT_DIR"
+sudo chown "$(id -un)" "$SUPPORT_DIR"
 sudo cp "$APP/Contents/MacOS/FanControl" "$HELPER"
 sudo chown root:wheel "$HELPER"; sudo chmod 755 "$HELPER"
 sudo tee "$PLIST" >/dev/null << DAEMON
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>Label</key><string>local.fancontrol.helper</string>
+<key>Label</key><string>$HELPER_LABEL</string>
 <key>ProgramArguments</key><array><string>$HELPER</string><string>--daemon</string></array>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 </dict></plist>
@@ -180,8 +216,8 @@ DAEMON
 sudo chmod 644 "$PLIST"
 sleep 1
 sudo launchctl bootstrap system "$PLIST"
-sudo rm -rf /Applications/FanControl.app
-sudo cp -R "$APP" /Applications/
+sudo rm -rf "$APP_DST"
+sudo cp -R "$APP" "$APP_DST"
 rm -rf "$APP" AppIcon.iconset
-echo "Готово: FanControl у Програмах"
-open /Applications/FanControl.app
+echo "Готово: $APP_DISPLAY_NAME у Програмах"
+open "$APP_DST"
