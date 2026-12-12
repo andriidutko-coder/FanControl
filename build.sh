@@ -52,16 +52,19 @@ BACKUP="$BASE/Backups/$(date +%Y%m%d-%H%M%S)-$VERSION"
 mkdir -p "$BACKUP"
 HAD_APP=0
 HAD_HELPER=0
+NEW_APP=0
+NEW_HELPER=0
 rollback() {
   local result=$?
   trap - ERR
   if [ "$result" -ne 0 ]; then
     echo "Помилка встановлення. Повертаю попередню версію..." >&2
     launchctl bootout system "$DAEMON_PLIST" >/dev/null 2>&1 || true
-    rm -rf "$APP_DST"
+    if [ "$NEW_APP" -eq 1 ]; then rm -rf "$APP_DST"; fi
     if [ "$HAD_APP" -eq 1 ] && [ -d "$BACKUP/FanControl.app" ]; then
       mv "$BACKUP/FanControl.app" "$APP_DST"
     fi
+    if [ "$NEW_HELPER" -eq 1 ]; then rm -f "$HELPER"; fi
     if [ "$HAD_HELPER" -eq 1 ] && [ -f "$BACKUP/local.fancontrol.helper" ]; then
       cp "$BACKUP/local.fancontrol.helper" "$HELPER"
       chown root:wheel "$HELPER"; chmod 755 "$HELPER"
@@ -102,8 +105,10 @@ if [ -f "$HELPER" ]; then
 fi
 launchctl bootout system "$DAEMON_PLIST" >/dev/null 2>&1 || true
 mv "$SOURCE_APP" "$APP_DST"
+NEW_APP=1
 install -o root -g wheel -m 755 "$APP_DST/Contents/MacOS/FanControl" "$HELPER.new"
 mv -f "$HELPER.new" "$HELPER"
+NEW_HELPER=1
 cat > "$DAEMON_PLIST" << DAEMON
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
