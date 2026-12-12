@@ -157,9 +157,12 @@ final class Model: ObservableObject {
         let keyStates: [[String: Any]] = allKeys.map { key in
             let value = smc.read(key)
             let valid = value?.isFinite == true
+            let isTemperatureKey = sensorKeys.contains(key)
+            let acceptedForDisplay = valid && (!isTemperatureKey || (value! > 5 && value! < 125))
             return [
                 "key": key,
                 "readable": valid,
+                "acceptedForDisplay": acceptedForDisplay,
                 "value": valid ? (value! as Any) : (NSNull() as Any)
             ]
         }
@@ -190,6 +193,9 @@ final class Model: ObservableObject {
             value.isFinite ? (value as Any) : (NSNull() as Any)
         }
         let missingKeys = keyStates.filter { ($0["readable"] as? Bool) != true }.compactMap { $0["key"] as? String }
+        let commandData = FileManager.default.contents(atPath: commandPath)
+        let command = commandData.flatMap { try? JSONDecoder().decode(Command.self, from: $0) }
+        let commandAge = command.map { Date().timeIntervalSince1970 - $0.time }
 
         var architecture = "unknown"
         #if arch(x86_64)
@@ -221,6 +227,12 @@ final class Model: ObservableObject {
                 "systemHelperInstalled": FileManager.default.fileExists(atPath: "/Library/PrivilegedHelperTools/local.fancontrol.helper"),
                 "launchDaemonPlistPresent": FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/local.fancontrol.helper.plist"),
                 "commandFilePresent": FileManager.default.fileExists(atPath: commandPath),
+                "latestCommand": [
+                    "timestamp": command?.time as Any? ?? NSNull(),
+                    "ageSeconds": commandAge as Any? ?? NSNull(),
+                    "freshWithin10Seconds": commandAge.map { $0 >= 0 && $0 < 10 } ?? false,
+                    "requestedRPM": command?.rpm as Any? ?? NSNull()
+                ],
                 "lastRefreshAt": lastRefreshAt == Date.distantPast
                     ? (NSNull() as Any) : (ISO8601DateFormatter().string(from: lastRefreshAt) as Any),
                 "cpuMaxFromTCKeysCelsius": cpuMax > 0 ? (cpuMax as Any) : (NSNull() as Any),
