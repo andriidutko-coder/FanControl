@@ -79,6 +79,7 @@ DAEMON_PLIST="__DAEMON_PLIST__"
 HELPER_LABEL="__HELPER_LABEL__"
 APP_BUNDLE_NAME="__APP_BUNDLE_NAME__"
 APP_DISPLAY_NAME="__APP_DISPLAY_NAME__"
+EXPECTED_BUNDLE_ID="__BUNDLE_ID__"
 mkdir -p "$BASE/Backups"
 STAGE="$(mktemp -d "$BASE/.update.XXXXXX")"
 chmod 700 "$STAGE"
@@ -121,7 +122,11 @@ fi
 ditto -x -k "$STAGE/update.zip" "$STAGE"
 SOURCE_APP="$STAGE/$APP_BUNDLE_NAME"
 if [ ! -x "$SOURCE_APP/Contents/MacOS/FanControl" ]; then
-  echo "У ZIP немає FanControl.app" >&2; false
+  echo "У ZIP немає виконуваного файла FanControl" >&2; false
+fi
+ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SOURCE_APP/Contents/Info.plist")"
+if [ "$ACTUAL_BUNDLE_ID" != "$EXPECTED_BUNDLE_ID" ]; then
+  echo "Bundle ID пакета не відповідає цільовому інсталятору" >&2; false
 fi
 plutil -lint "$SOURCE_APP/Contents/Info.plist"
 codesign --verify --deep --strict "$SOURCE_APP"
@@ -167,6 +172,7 @@ sed -i '' \
   -e "s|__HELPER_LABEL__|$HELPER_LABEL|g" \
   -e "s|__APP_BUNDLE_NAME__|$APP|g" \
   -e "s|__APP_DISPLAY_NAME__|$APP_DISPLAY_NAME|g" \
+  -e "s|__BUNDLE_ID__|$BUNDLE_ID|g" \
   "$APP/Contents/Resources/privileged-install.sh"
 chmod 755 "$APP/Contents/Resources/privileged-install.sh"
 "$APP/Contents/MacOS/FanControl" --icon AppIcon.iconset
