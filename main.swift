@@ -545,13 +545,15 @@ final class Model: ObservableObject {
 // MARK: - Інтерфейс
 
 // Палітра «алюміній і повітря»: графіт, холодний блакитний, тепло лише для нагріву
-let bg = Color(red: 0.055, green: 0.075, blue: 0.12)
-let panel = Color(red: 0.105, green: 0.135, blue: 0.20)
+let bg = Color(red: 0.045, green: 0.060, blue: 0.105)
+let panel = Color(red: 0.090, green: 0.115, blue: 0.175)
+let panelRaised = Color(red: 0.125, green: 0.155, blue: 0.225)
 let air = Color(red: 0.28, green: 0.78, blue: 1.0)
-let violet = Color(red: 0.60, green: 0.48, blue: 1.0)
+let violet = Color(red: 0.62, green: 0.48, blue: 1.0)
 let mint = Color(red: 0.25, green: 0.88, blue: 0.68)
 let amber = Color(red: 1.0, green: 0.68, blue: 0.30)
-func heat(_ t: Double) -> Color { t < 60 ? mint : t < 80 ? amber : Color(red: 1, green: 0.34, blue: 0.40) }
+let rose = Color(red: 1.0, green: 0.39, blue: 0.52)
+func heat(_ t: Double) -> Color { t < 60 ? mint : t < 80 ? amber : rose }
 
 final class Spin: ObservableObject { @Published var angle = 0.0 }
 
@@ -598,11 +600,12 @@ struct Graph: View {
 extension View {
     func card() -> some View {
         padding(18)
-            .background(LinearGradient(colors: [panel.opacity(0.98), panel.opacity(0.72), violet.opacity(0.055)],
+            .background(LinearGradient(colors: [panelRaised.opacity(0.96), panel.opacity(0.98), violet.opacity(0.045)],
                                        startPoint: .topLeading, endPoint: .bottomTrailing))
-            .cornerRadius(20)
-            .overlay(RoundedRectangle(cornerRadius: 20).stroke(air.opacity(0.13), lineWidth: 1))
-            .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 7)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.white.opacity(0.075), lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.20), radius: 12, x: 0, y: 6)
     }
 }
 
@@ -634,6 +637,7 @@ struct Options: View {
     @AppStorage("autoPower") private var autoPower = false
     @State private var login = FileManager.default.fileExists(atPath: agentURL.path)
     @State private var loginStatus = ""
+    @State private var revertingLoginToggle = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -661,7 +665,12 @@ struct Options: View {
                     in: RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(air.opacity(0.16), lineWidth: 1))
         .onChange(of: login) { _, enabled in
+            if revertingLoginToggle {
+                revertingLoginToggle = false
+                return
+            }
             if let error = setLogin(enabled) {
+                revertingLoginToggle = true
                 login = !enabled
                 loginStatus = "Не вдалося змінити автозапуск: \(error)"
             } else {
@@ -1234,15 +1243,15 @@ struct ContentView: View {
     }
 
     private var healthChecks: [(String, String, Bool)] {
-        let cpuOK = m.cpuMax > 5 && m.cpuMax < 125
+        let cpuOK = m.cpuMax > 5 && m.cpuMax < 90
         let smcOK = !m.fans.isEmpty || !m.temps.isEmpty
         let rpmOK = !m.fans.isEmpty && m.fans.allSatisfy { $0.actualValid && $0.actual >= 0 && $0.actual <= 20000 }
         let limitsOK = !m.fans.isEmpty && m.fans.allSatisfy { $0.limitsValid && $0.max > $0.min }
         return [
             ("Зв'язок з AppleSMC", smcOK ? "Активний" : "Немає зв'язку", smcOK),
-            ("Датчики процесора", cpuOK ? "Показники отримуються" : "Немає коректних даних", cpuOK),
-            ("Обертання вентиляторів", rpmOK ? "Показники в нормі" : "Є недоступні показники", rpmOK),
-            ("Межі швидкості", limitsOK ? "Зчитані коректно" : "Потрібна перевірка", limitsOK)
+            ("Температура CPU", cpuOK ? "Нижче 90 °C" : (m.cpuMax > 5 ? "Висока температура" : "Немає даних"), cpuOK),
+            ("Зчитування обертів", rpmOK ? "Дані доступні" : "Немає повних даних", rpmOK),
+            ("Межі вентиляторів", limitsOK ? "Зчитані коректно" : "Потрібна перевірка", limitsOK)
         ]
     }
 
@@ -1253,9 +1262,9 @@ struct ContentView: View {
                 Image(systemName: allOK ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                     .font(.title2).foregroundStyle(allOK ? mint : amber)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(allOK ? "Перевірки пройдені" : "Потрібна увага")
+                    Text(allOK ? "Моніторинг справний" : "Потрібна увага")
                         .font(.headline).foregroundStyle(allOK ? mint : amber)
-                    Text("Експрес-перевірка обладнання")
+                    Text("Перевірка доступності датчиків і телеметрії")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -1269,11 +1278,12 @@ struct ContentView: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 136, alignment: .leading)
         .padding(16)
-        .background(LinearGradient(colors: [panel, violet.opacity(0.12)], startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(violet.opacity(0.24)))
+        .background(LinearGradient(colors: [panelRaised, violet.opacity(0.15), air.opacity(0.045)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(violet.opacity(0.28), lineWidth: 1))
     }
 
     private var coolingPage: some View {
@@ -1281,10 +1291,10 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 12) {
                 sectionTitle("Швидкі профілі", subtitle: "Застосовуються до всіх доступних вентиляторів")
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 125), spacing: 10)], spacing: 10) {
-                    presetButton("Авто", symbol: "leaf", description: "Керування macOS") { m.preset(0) }
-                    presetButton("Тихо", symbol: "moon", description: "Низький шум") { m.quiet() }
-                    presetButton("Прохолода", symbol: "snowflake", description: "Активніше охолодження") { m.cool() }
-                    presetButton("Максимум", symbol: "wind", description: "Максимальні оберти") { m.preset(1, full: true) }
+                    presetButton("Авто", symbol: "leaf", description: "Керування macOS", accent: mint) { m.preset(0) }
+                    presetButton("Тихо", symbol: "moon", description: "Низький шум", accent: violet) { m.quiet() }
+                    presetButton("Прохолода", symbol: "snowflake", description: "Активніше охолодження", accent: air) { m.cool() }
+                    presetButton("Максимум", symbol: "wind", description: "Максимальні оберти", accent: rose) { m.preset(1, full: true) }
                 }
                 Divider().overlay(Color.white.opacity(0.08))
                 HStack {
@@ -1368,10 +1378,12 @@ struct ContentView: View {
                 .foregroundStyle(color).monospacedDigit()
             Text(detail).font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
-        .padding(16)
-        .background(panel, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.07)))
+        .frame(maxWidth: .infinity, minHeight: 136, alignment: .leading)
+        .padding(18)
+        .background(LinearGradient(colors: [panelRaised, air.opacity(0.075)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(air.opacity(0.20), lineWidth: 1))
     }
 
     private func sectionTitle(_ title: String, subtitle: String) -> some View {
@@ -1398,22 +1410,26 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(18)
-        .background(panel, in: RoundedRectangle(cornerRadius: 16))
+        .background(LinearGradient(colors: [panelRaised, amber.opacity(0.055)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(amber.opacity(0.16), lineWidth: 1))
     }
 
-    private func presetButton(_ title: String, symbol: String, description: String,
+    private func presetButton(_ title: String, symbol: String, description: String, accent: Color,
                               action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 7) {
-                Label(title, systemImage: symbol).font(.subheadline.weight(.semibold))
+                Label(title, systemImage: symbol).font(.subheadline.weight(.semibold)).foregroundStyle(accent)
                 Text(description).font(.caption2).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, minHeight: 66, alignment: .leading)
-            .padding(12)
-            .background(LinearGradient(colors: [air.opacity(0.12), violet.opacity(0.10)], startPoint: .topLeading, endPoint: .bottomTrailing),
-                        in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(air.opacity(0.22), lineWidth: 1))
+            .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+            .padding(14)
+            .background(LinearGradient(colors: [accent.opacity(0.15), panelRaised, accent.opacity(0.055)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(accent.opacity(0.28), lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
@@ -1527,9 +1543,12 @@ struct ContentView: View {
                     .font(.caption).foregroundStyle(.orange)
             }
         }
-        .padding(18)
-        .background(panel, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.07)))
+        .padding(20)
+        .background(LinearGradient(colors: [panelRaised, panel, violet.opacity(0.045)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(air.opacity(0.17), lineWidth: 1))
+        .shadow(color: Color.black.opacity(0.16), radius: 12, x: 0, y: 5)
     }
 }
 // MARK: - Запуск
