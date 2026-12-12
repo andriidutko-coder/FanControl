@@ -40,6 +40,20 @@ struct FanControlCoreTests {
                                         sensorTemperature: 70) == nil, "invalid curve fails safe")
         expect(FanControlCore.targetRPM(setting: manual, minimum: 5000, maximum: 1000,
                                         sensorTemperature: nil) == nil, "invalid fan range fails safe")
+        let systemSample = """
+        **** SMC sensors ****
+        CPU Thermal level: 40
+        GPU Thermal level: 2
+        Fan: 1986.85 rpm
+        CPU die temperature: 59.93 C
+        GPU die temperature: 53.00 C
+        """
+        let parsed = FanControlCore.parsePowermetrics(systemSample)
+        expect(parsed?.cpuDieTemperature == 59.93, "parse independent macOS CPU temperature")
+        expect(parsed?.gpuDieTemperature == 53.0, "parse independent macOS GPU temperature")
+        expect(parsed?.fanRPM == [1986.85], "parse independent macOS fan RPM")
+        expect(FanControlCore.parsePowermetrics("no SMC data") == nil, "reject missing system telemetry")
+
         print("FanControlCore: all tests passed")
     }
 }
