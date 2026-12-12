@@ -597,8 +597,12 @@ struct Graph: View {
 
 extension View {
     func card() -> some View {
-        padding(18).background(panel.opacity(0.85)).cornerRadius(20)
-            .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.white.opacity(0.07)))
+        padding(18)
+            .background(LinearGradient(colors: [panel.opacity(0.98), panel.opacity(0.72), violet.opacity(0.055)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing))
+            .cornerRadius(20)
+            .overlay(RoundedRectangle(cornerRadius: 20).stroke(air.opacity(0.13), lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 7)
     }
 }
 
@@ -653,8 +657,9 @@ struct Options: View {
             }
         }
         .padding(18)
-        .background(panel, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.07)))
+        .background(LinearGradient(colors: [panel, air.opacity(0.075)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(air.opacity(0.16), lineWidth: 1))
         .onChange(of: login) { _, enabled in
             if let error = setLogin(enabled) {
                 login = !enabled
@@ -1114,6 +1119,8 @@ struct ContentView: View {
                         .padding(.vertical, 5)
                 }
                 .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
+                .background(Color.clear)
                 Spacer(minLength: 4)
                 HStack(spacing: 8) {
                     Circle().fill(m.cpuMax > 90 ? Color.orange : Color.green).frame(width: 8, height: 8)
@@ -1124,7 +1131,7 @@ struct ContentView: View {
             }
             .padding(.top, 18)
             .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 245)
-            .background(LinearGradient(colors: [Color(red: 0.07, green: 0.10, blue: 0.18), Color(red: 0.10, green: 0.08, blue: 0.19)], startPoint: .topLeading, endPoint: .bottomTrailing))
+            .background(LinearGradient(colors: [Color(red: 0.045, green: 0.065, blue: 0.12), Color(red: 0.10, green: 0.075, blue: 0.18), Color(red: 0.055, green: 0.12, blue: 0.17)], startPoint: .topLeading, endPoint: .bottomTrailing))
         } detail: {
             Group {
                 if currentPage == .overview {
@@ -1246,7 +1253,7 @@ struct ContentView: View {
                 Image(systemName: allOK ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                     .font(.title2).foregroundStyle(allOK ? mint : amber)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(allOK ? "Система справна" : "Потрібна увага")
+                    Text(allOK ? "Перевірки пройдені" : "Потрібна увага")
                         .font(.headline).foregroundStyle(allOK ? mint : amber)
                     Text("Експрес-перевірка обладнання")
                         .font(.caption).foregroundStyle(.secondary)
@@ -1404,8 +1411,9 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 66, alignment: .leading)
             .padding(12)
-            .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.07)))
+            .background(LinearGradient(colors: [air.opacity(0.12), violet.opacity(0.10)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(air.opacity(0.22), lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
