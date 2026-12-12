@@ -39,11 +39,11 @@ if ! xcrun --find swiftc >/dev/null 2>&1; then
 fi
 echo "Компіляція, зачекайте..."
 if [ "$TEST_BUILD" -eq 1 ]; then
-  COMPILE=(-D FANCONTROL_TESTING)
+  COMPILE_FLAG="-D FANCONTROL_TESTING"
 else
-  COMPILE=()
+  COMPILE_FLAG=""
 fi
-if ! xcrun swiftc -O "${COMPILE[@]}" FanControlCore.swift Diagnostics.swift main.swift -o FanControl.bin > build-log.txt 2>&1; then
+if ! xcrun swiftc -O $COMPILE_FLAG FanControlCore.swift Diagnostics.swift main.swift -o FanControl.bin > build-log.txt 2>&1; then
   echo "ПОМИЛКА КОМПІЛЯЦІЇ. Апку не створено. Надішліть цей текст:"
   grep -A3 "error:" build-log.txt | head -40
   exit 1
@@ -95,12 +95,12 @@ rollback() {
     echo "Помилка встановлення. Повертаю попередню версію..." >&2
     launchctl bootout system "$DAEMON_PLIST" >/dev/null 2>&1 || true
     if [ "$NEW_APP" -eq 1 ]; then rm -rf "$APP_DST"; fi
-    if [ "$HAD_APP" -eq 1 ] && [ -d "$BACKUP/FanControl.app" ]; then
-      mv "$BACKUP/FanControl.app" "$APP_DST"
+    if [ "$HAD_APP" -eq 1 ] && [ -d "$BACKUP/$APP_BUNDLE_NAME" ]; then
+      mv "$BACKUP/$APP_BUNDLE_NAME" "$APP_DST"
     fi
     if [ "$NEW_HELPER" -eq 1 ]; then rm -f "$HELPER"; fi
     if [ "$HAD_HELPER" -eq 1 ] && [ -f "$BACKUP/$(basename "$HELPER")" ]; then
-      cp "$BACKUP/local.fancontrol.helper" "$HELPER"
+      cp "$BACKUP/$(basename "$HELPER")" "$HELPER"
       chown root:wheel "$HELPER"; chmod 755 "$HELPER"
     fi
     if [ -f "$DAEMON_PLIST" ]; then
@@ -130,11 +130,11 @@ if [ "$BUNDLE_VERSION" != "$VERSION" ]; then
   echo "Версія програми не збігається з релізом" >&2; false
 fi
 if [ -d "$APP_DST" ]; then
-  mv "$APP_DST" "$BACKUP/FanControl.app"
+  mv "$APP_DST" "$BACKUP/$APP_BUNDLE_NAME"
   HAD_APP=1
 fi
 if [ -f "$HELPER" ]; then
-  cp "$HELPER" "$BACKUP/local.fancontrol.helper"
+  cp "$HELPER" "$BACKUP/$(basename "$HELPER")"
   HAD_HELPER=1
 fi
 launchctl bootout system "$DAEMON_PLIST" >/dev/null 2>&1 || true
@@ -199,7 +199,7 @@ fi
 echo "Встановлення (потрібне підтвердження адміністратора)..."
 PLIST="$DAEMON_PLIST"
 if [ -n "${NEED_AUTH:-}" ]; then sudo -v; fi
-pkill -x FanControl || true
+if [ "$TEST_BUILD" -eq 0 ]; then pkill -x FanControl || true; fi
 sudo launchctl bootout system "$PLIST" 2>/dev/null || true
 sudo mkdir -p /Library/PrivilegedHelperTools "$SUPPORT_DIR"
 sudo chown "$(id -un)" "$SUPPORT_DIR"
