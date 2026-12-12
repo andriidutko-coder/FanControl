@@ -882,9 +882,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func tick() {
         model.refresh()
         let mode = UserDefaults.standard.integer(forKey: "menu")
-        let t = "\(Int(model.cpuMax))°", r = "\(Int(model.fans.map { $0.actual }.max() ?? 0))"
+        let t = model.cpuMax > 5 ? "\(Int(model.cpuMax))°" : "—°"
+        let validRPM = model.fans.filter { $0.actualValid }.map { $0.actual }
+        let r = validRPM.max().map { "\(Int($0))" } ?? "—"
         item.button?.title = " " + (mode == 0 ? t : mode == 1 ? r : t + " " + r)
-        item.button?.toolTip = model.fans.map { "\(Int($0.actual)) об/хв" }.joined(separator: ", ")
+        item.button?.toolTip = model.fans.map {
+            $0.actualValid ? "\(Int($0.actual)) об/хв" : "F\($0.id)Ac: немає даних"
+        }.joined(separator: ", ")
     }
 
     // Швидкість анімації залежить від обертів; 0 об/хв означає, що значок стоїть
