@@ -114,6 +114,7 @@ final class Model: ObservableObject {
     @Published var settings: [FanSetting] = [] { didSet { save(settings, "current"); apply() } }
     @Published var message = ""
     @Published var keys: [String] = []
+    @Published var availableKeys: [String] = []
     @Published var history: [Sample] = []
     @Published var check = ""
     var sleeping = false
@@ -168,7 +169,8 @@ final class Model: ObservableObject {
             return (key, value)
         })
         temps = readings
-        keys = ["CPU"] + sensors.map { $0.0 }.filter { $0 != "CPU" && readings[$0] != nil }
+        keys = ["CPU"] + sensors.map { $0.0 }.filter { $0 != "CPU" }
+        availableKeys = (cpuMax > 5 ? ["CPU"] : []) + sensors.map { $0.0 }.filter { $0 != "CPU" && readings[$0] != nil }
         temps["CPU"] = cpuMax > 0 ? cpuMax : nil
 
         for i in fans.indices {
@@ -818,7 +820,7 @@ struct ContentView: View {
                 }
                 if s.wrappedValue.mode == 2 {
                     Picker("Датчик", selection: s.sensor) {
-                        ForEach(m.keys, id: \.self) { key in
+                        ForEach(m.availableKeys, id: \.self) { key in
                             Text(key == "CPU" ? label(key) : label(key) + " · " + key).tag(key)
                         }
                     }
