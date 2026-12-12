@@ -2,14 +2,15 @@
 # Створює FanControl.app поруч із main.swift
 set -euo pipefail
 cd "$(dirname "$0")"
+SOURCE_VERSION="$(awk -F'"' '/^let sourceVersion = / { print $2; exit }' main.swift)"
 if [ -f version.txt ]; then
   VERSION="$(tr -d '[:space:]' < version.txt)"
 else
   # Compatibility path for the original 1.1 updater, which downloads only main.swift and build.sh.
-  VERSION="$(sed -n 's/^let sourceVersion = "\\([^"]*\\)".*/\\1/p' main.swift | head -1)"
+  VERSION="$SOURCE_VERSION"
 fi
-if ! [[ "$VERSION" =~ ^[0-9]+([.][0-9]+){1,3}$ ]]; then
-  echo "Некоректна версія у version.txt: $VERSION"; exit 1
+if ! [[ "$VERSION" =~ ^[0-9]+([.][0-9]+){1,3}$ ]] || [ "$VERSION" != "$SOURCE_VERSION" ]; then
+  echo "Версії у main.swift та version.txt не збігаються або некоректні: $VERSION / $SOURCE_VERSION"; exit 1
 fi
 APP=FanControl.app
 rm -rf "$APP"
@@ -161,7 +162,7 @@ fi
 echo "Встановлення (потрібне підтвердження адміністратора)..."
 HELPER=/Library/PrivilegedHelperTools/local.fancontrol.helper
 PLIST=/Library/LaunchDaemons/local.fancontrol.helper.plist
-[ -n "${NEED_AUTH:-}" ] && sudo -v
+if [ -n "${NEED_AUTH:-}" ]; then sudo -v; fi
 pkill -x FanControl || true
 sudo launchctl bootout system "$PLIST" 2>/dev/null || true
 sudo mkdir -p /Library/PrivilegedHelperTools "/Library/Application Support/FanControl"
