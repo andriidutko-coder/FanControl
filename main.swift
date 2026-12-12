@@ -112,8 +112,25 @@ private func sysctlString(_ name: String) -> String? {
     return String(cString: buffer)
 }
 let curveTemps = FanControlCore.curveTemperatures
+#if FANCONTROL_TESTING
+let supportDir = "/Library/Application Support/FanControl-Test"
+let helperPath = "/Library/PrivilegedHelperTools/local.fancontrol.test.helper"
+let daemonPlistPath = "/Library/LaunchDaemons/local.fancontrol.test.helper.plist"
+let helperLabel = "local.fancontrol.test.helper"
+let appBundleIdentifier = "local.fancontrol.test"
+let appDisplayName = "FanControl Test"
+let isTestBuild = true
+#else
 let supportDir = "/Library/Application Support/FanControl"
+let helperPath = "/Library/PrivilegedHelperTools/local.fancontrol.helper"
+let daemonPlistPath = "/Library/LaunchDaemons/local.fancontrol.helper.plist"
+let helperLabel = "local.fancontrol.helper"
+let appBundleIdentifier = "local.fancontrol"
+let appDisplayName = "FanControl"
+let isTestBuild = false
+#endif
 let commandPath = supportDir + "/command.json"
+let appLaunchDate = Date()
 struct Sample { let temp: Double; let rpm: Double }
 
 final class Model: ObservableObject {
@@ -184,7 +201,8 @@ final class Model: ObservableObject {
                 "fanIndex": index,
                 "mode": setting.mode,
                 "modeName": setting.mode == 0 ? "auto" : setting.mode == 1 ? "manual" : "curve",
-                "requestedRPM": setting.rpm.isFinite ? (setting.rpm as Any) : (NSNull() as Any),
+                "manualRPMSetting": setting.mode == 1 && setting.rpm.isFinite ? (setting.rpm as Any) : (NSNull() as Any),
+                "manualRPMSettingApplies": setting.mode == 1,
                 "sensor": setting.sensor,
                 "curvePercent": setting.curve
             ]
@@ -205,13 +223,15 @@ final class Model: ObservableObject {
         #endif
 
         let report: [String: Any] = [
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "generatedAt": ISO8601DateFormatter().string(from: Date()),
             "app": [
-                "name": "FanControl",
+                "name": appDisplayName,
+                "buildVariant": isTestBuild ? "test-isolated" : "production",
                 "version": appVersion,
                 "sourceVersion": sourceVersion,
-                "processUptimeSeconds": ProcessInfo.processInfo.systemUptime
+                "appUptimeSeconds": max(0, Date().timeIntervalSince(appLaunchDate)),
+                "systemUptimeSeconds": ProcessInfo.processInfo.systemUptime
             ],
             "system": [
                 "macOS": ProcessInfo.processInfo.operatingSystemVersionString,
@@ -224,8 +244,10 @@ final class Model: ObservableObject {
             "telemetry": [
                 "source": "AppleSMC direct key reads",
                 "smcConnection": "available",
-                "systemHelperInstalled": FileManager.default.fileExists(atPath: "/Library/PrivilegedHelperTools/local.fancontrol.helper"),
-                "launchDaemonPlistPresent": FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/local.fancontrol.helper.plist"),
+                "systemHelperInstalled": FileManager.default.fileExists(atPath: helperPath),
+                "launchDaemonPlistPresent": FileManager.default.fileExists(atPath: daemonPlistPath),
+                "helperLabel": helperLabel,
+                "isolatedTestBuild": isTestBuild,
                 "commandFilePresent": FileManager.default.fileExists(atPath: commandPath),
                 "latestCommand": [
                     "timestamp": command?.time as Any? ?? NSNull(),
@@ -568,11 +590,12 @@ struct Options: View {
         }.frame(maxWidth: .infinity, alignment: .leading).card()
     }
 }
-let agentURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/local.fancontrol.plist")
+let agentURL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/LaunchAgents/\(helperLabel).plist")
 func setLogin(_ on: Bool) {
     guard on else { try? FileManager.default.removeItem(at: agentURL); return }
     try? FileManager.default.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let plist: NSDictionary = ["Label": "local.fancontrol", "RunAtLoad": true, "AbandonProcessGroup": true, "ProgramArguments": [Bundle.main.executablePath!]]
+    let plist: NSDictionary = ["Label": helperLabel, "RunAtLoad": true, "AbandonProcessGroup": true, "ProgramArguments": [Bundle.main.executablePath!]]
     plist.write(to: agentURL, atomically: true)
 }
 
@@ -702,7 +725,7 @@ final class Updater: ObservableObject {
             let appURL = extraction.appendingPathComponent("FanControl.app", isDirectory: true)
             guard FileManager.default.fileExists(atPath: appURL.appendingPathComponent("Contents/MacOS/FanControl").path),
                   let bundle = Bundle(url: appURL),
-                  bundle.bundleIdentifier == "local.fancontrol",
+                  bundle.bundleIdentifier == appBundleIdentifier,
                   bundle.infoDictionary?["CFBundleShortVersionString"] as? String == version else {
                 throw UpdateError.invalidBundle
             }
@@ -758,7 +781,7 @@ final class Updater: ObservableObject {
                         relaunch.arguments = [
                             "/bin/sh", "-c",
                             "old_pid=\"$1\"; app_path=\"$2\"; while /bin/kill -0 \"$old_pid\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$app_path\"",
-                            "FanControl-relauncher", String(oldPID), "/Applications/FanControl.app"
+                            "FanControl-relauncher", String(oldPID), "/Applications/\(appDisplayName).app"
                         ]
                         relaunch.standardOutput = FileHandle.nullDevice
                         relaunch.standardError = FileHandle.nullDevice
@@ -1086,7 +1109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
-        window.title = "FanControl"
+        window.title = appDisplayName
         window.contentView = NSHostingView(rootView: ContentView(m: model, spin: spin))
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
