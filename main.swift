@@ -89,13 +89,6 @@ final class SMC {
 
 // MARK: - Модель
 
-struct FanSetting: Codable {
-    var mode = 0          // 0 авто, 1 фіксовані оберти, 2 за датчиком
-    var rpm = 3000.0
-    var sensor = "CPU"
-    var curve = [0.0, 15, 40, 75, 100]   // % обертів при curveTemps
-}
-
 struct Fan: Identifiable {
     let id: Int
     var actual = 0.0, min = 0.0, max = 1.0, target = 0.0
@@ -107,17 +100,9 @@ let sensors: [(String, String)] = [
     ("TB0T", "Батарея"), ("Ts0P", "Упор для долонь, лівий"), ("Ts1P", "Упор для долонь, правий"),
     ("TaLC", "Повітря зліва"), ("TaRC", "Повітря справа"), ("Tm0P", "Материнська плата"), ("TW0P", "Wi‑Fi")]
 func label(_ k: String) -> String { sensors.first { $0.0 == k }?.1 ?? k }
-let curveTemps = [40.0, 55, 65, 75, 90]
+let curveTemps = FanControlCore.curveTemperatures
 let supportDir = "/Library/Application Support/FanControl"
 let commandPath = supportDir + "/command.json"
-struct Command: Codable { let time: Double; let rpm: [Double] }   // 0 = авто
-func interpolate(_ t: Double, _ v: [Double]) -> Double {
-    if t <= curveTemps[0] { return v[0] }
-    for i in 1..<curveTemps.count where t <= curveTemps[i] {
-        return v[i-1] + (v[i] - v[i-1]) * (t - curveTemps[i-1]) / (curveTemps[i] - curveTemps[i-1])
-    }
-    return v[v.count - 1]
-}
 struct Sample { let temp: Double; let rpm: Double }
 
 final class Model: ObservableObject {
@@ -143,7 +128,7 @@ final class Model: ObservableObject {
             Fan(id: $0, min: smc.read("F\($0)Mn") ?? 1200, max: smc.read("F\($0)Mx") ?? 5500)
         }
         let saved = load("current") ?? []
-        settings = saved.count == count ? saved : Array(repeating: FanSetting(), count: count)
+        settings = FanControlCore.normalizedSettings(saved, fanCount: count)
         refresh()
     }
 
@@ -217,21 +202,38 @@ final class Model: ObservableObject {
 
     func apply(ramp: Bool = false) {
         guard settings.count == fans.count, !sleeping else { return }
+
+        // Without a trustworthy CPU temperature, never keep a forced fan speed.
+        guard cpuMax > 5, cpuMax < 120 else {
+            let safe = fans.map { _ in 0.0 }
+            for i in fans.indices { fans[i].target = 0 }
+            send(safe)
+            return
+        }
+
         var out: [Double] = []
-        for f in fans {
-            let s = settings[f.id]
-            var target = s.rpm
-            if s.mode == 2 {
-                guard let t = temps[s.sensor] else { out.append(0); continue }
-                target = f.min + interpolate(t, s.curve) / 100 * (f.max - f.min)
-                // плавно: швидше вгору, повільніше вниз
-                if ramp {
-                    let old = last[f.id] ?? f.actual
-                    target = Swift.min(Swift.max(target, old - 200), old + 600)
-                    last[f.id] = target
-                } else { target = last[f.id] ?? f.actual }
+        for fan in fans {
+            let setting = settings[fan.id]
+            guard var target = FanControlCore.targetRPM(
+                setting: setting,
+                minimum: fan.min,
+                maximum: fan.max,
+                sensorTemperature: temps[setting.sensor]
+            ) else {
+                out.append(0)
+                continue
             }
-            out.append(s.mode == 0 || cpuMax >= 95 ? 0 : Swift.min(Swift.max(target, f.min), f.max))
+
+            if setting.mode == 2 {
+                if ramp {
+                    let old = last[fan.id] ?? fan.actual
+                    target = Swift.min(Swift.max(target, old - 200), old + 600)
+                    last[fan.id] = target
+                } else {
+                    target = last[fan.id] ?? fan.actual
+                }
+            }
+            out.append(cpuMax >= 95 ? 0 : Swift.min(Swift.max(target, fan.min), fan.max))
         }
         for i in fans.indices { fans[i].target = out[i] }
         send(out)
@@ -838,11 +840,20 @@ func runDaemon() -> Never {
     term.setEventHandler { set([]); exit(0) }
     term.resume()
     let timer = Timer(timeInterval: 1, repeats: true) { _ in
-        let hot = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"].compactMap { smc.read($0) }.contains { $0 >= 95 && $0 < 120 }
-        guard !hot, let data = FileManager.default.contents(atPath: commandPath),
-              let c = try? JSONDecoder().decode(Command.self, from: data),
-              abs(Date().timeIntervalSince1970 - c.time) < 10 else { set([]); return }
-        set(c.rpm)
+        let cpuReadings = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
+            .compactMap { smc.read($0) }
+            .filter { $0.isFinite && $0 > 5 && $0 < 120 }
+        guard !cpuReadings.isEmpty, !cpuReadings.contains(where: { $0 >= 95 }),
+              let data = FileManager.default.contents(atPath: commandPath),
+              let command = try? JSONDecoder().decode(Command.self, from: data),
+              command.time.isFinite,
+              abs(Date().timeIntervalSince1970 - command.time) < 10,
+              command.rpm.count == count,
+              command.rpm.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 20000 }) else {
+            set([])
+            return
+        }
+        set(command.rpm)
     }
     RunLoop.main.add(timer, forMode: .common)
     withExtendedLifetime(term) { RunLoop.main.run() }
