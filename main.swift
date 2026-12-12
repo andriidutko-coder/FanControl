@@ -127,8 +127,8 @@ final class Model: ObservableObject {
         let countValue = smc.read("FNum") ?? 0
         let count = countValue.isFinite && countValue >= 0 && countValue <= 8 ? Int(countValue) : 0
         fans = (0..<count).map { index in
-            let minimum = smc.read("F\\(index)Mn")
-            let maximum = smc.read("F\\(index)Mx")
+            let minimum = smc.read("F\(index)Mn")
+            let maximum = smc.read("F\(index)Mx")
             let valid = minimum.map { $0.isFinite && $0 >= 0 } == true
                 && maximum.map { $0.isFinite && $0 >= 0 } == true
                 && (maximum ?? -1) >= (minimum ?? 0)
@@ -172,7 +172,7 @@ final class Model: ObservableObject {
         temps["CPU"] = cpuMax > 0 ? cpuMax : nil
 
         for i in fans.indices {
-            if let value = smc.read("F\\(i)Ac"), value.isFinite, value >= 0, value <= 20000 {
+            if let value = smc.read("F\(i)Ac"), value.isFinite, value >= 0, value <= 20000 {
                 fans[i].actual = value
                 fans[i].actualValid = true
             } else {
