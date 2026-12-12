@@ -347,7 +347,8 @@ func setLogin(_ on: Bool) {
     plist.write(to: agentURL, atomically: true)
 }
 
-let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0"
+let sourceVersion = "1.2"
+let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? sourceVersion
 
 private struct GitHubRelease: Decodable {
     let tag_name: String
@@ -395,7 +396,7 @@ final class Updater: ObservableObject {
                 }
                 guard let asset = release.assets.first(where: { $0.name == self.assetName }),
                       let digest = asset.digest, digest.hasPrefix("sha256:"),
-                      digest.dropFirst(7).count == 64 else {
+                      digest.dropFirst(7).range(of: #"^[0-9a-fA-F]{64}$"#, options: .regularExpression) != nil else {
                     self.status = "У релізі немає ZIP-файлу з SHA-256 digest. Оновлення недоступне."
                     return
                 }
@@ -413,7 +414,7 @@ final class Updater: ObservableObject {
 
     func install() {
         guard !busy, let asset = latestAsset, let version = latestVersion,
-              let url = URL(string: asset.browser_download_url),
+              let url = URL(string: asset.browser_download_url), url.host == "github.com",
               let expectedDigest = asset.digest?.replacingOccurrences(of: "sha256:", with: ""),
               let expectedSize = asset.size, expectedSize > 0, expectedSize <= 250_000_000 else {
             status = "Немає перевіреного пакета оновлення. Спочатку перевір оновлення ще раз."
