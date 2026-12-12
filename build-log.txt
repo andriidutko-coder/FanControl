@@ -1,0 +1,9 @@
+main.swift:337:74: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+335 |             }
+336 |             Toggle("Батарея: тихо, зарядка: прохолода", isOn: $autoPower)
+337 |             Toggle("Запускати при вході", isOn: $login).onChange(of: login) { on in setLogin(on) }
+    |                                                         `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+338 |         }.frame(maxWidth: .infinity, alignment: .leading).card()
+339 |     }
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
