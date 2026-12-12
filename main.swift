@@ -7,6 +7,7 @@ import IOKit
 import IOKit.ps
 import CryptoKit
 import UserNotifications
+import Darwin
 
 // MARK: - SMC
 
@@ -102,6 +103,14 @@ let sensors: [(String, String)] = [
     ("TB0T", "Батарея"), ("Ts0P", "Упор для долонь, лівий"), ("Ts1P", "Упор для долонь, правий"),
     ("TaLC", "Повітря зліва"), ("TaRC", "Повітря справа"), ("Tm0P", "Материнська плата"), ("TW0P", "Wi‑Fi")]
 func label(_ k: String) -> String { sensors.first { $0.0 == k }?.1 ?? k }
+
+private func sysctlString(_ name: String) -> String? {
+    var size = 0
+    guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 1 else { return nil }
+    var buffer = [CChar](repeating: 0, count: size)
+    guard sysctlbyname(name, &buffer, &size, nil, 0) == 0 else { return nil }
+    return String(cString: buffer)
+}
 let curveTemps = FanControlCore.curveTemperatures
 let supportDir = "/Library/Application Support/FanControl"
 let commandPath = supportDir + "/command.json"
@@ -111,7 +120,13 @@ final class Model: ObservableObject {
     let smc: SMC
     @Published var fans: [Fan] = []
     @Published var temps: [String: Double] = [:]
-    @Published var settings: [FanSetting] = [] { didSet { save(settings, "current"); apply() } }
+    @Published var settings: [FanSetting] = [] {
+        didSet {
+            save(settings, "current")
+            recordDiagnosticEvent("Змінено профіль керування вентиляторами")
+            apply()
+        }
+    }
     @Published var message = ""
     @Published var keys: [String] = []
     @Published var availableKeys: [String] = []
@@ -122,6 +137,112 @@ final class Model: ObservableObject {
     private var hotTicks = 0
     private var lastAlert = Date.distantPast
     private var onBattery: Bool?
+    private var diagnosticEvents: [String] = []
+    private var lastRefreshAt = Date.distantPast
+
+    private func recordDiagnosticEvent(_ message: String) {
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        diagnosticEvents.append("\(timestamp) \(message)")
+        if diagnosticEvents.count > 200 {
+            diagnosticEvents.removeFirst(diagnosticEvents.count - 200)
+        }
+    }
+
+    func makeDiagnosticReportData() throws -> Data {
+        let sensorKeys = sensors.map { $0.0 }.filter { $0 != "CPU" }
+        let fanKeys = fans.flatMap { ["F\($0.id)Ac", "F\($0.id)Mn", "F\($0.id)Mx"] }
+        let allKeys = Array(Set(["FNum"] + sensorKeys + fanKeys)).sorted()
+        let keyStates: [[String: Any]] = allKeys.map { key in
+            let value = smc.read(key)
+            let valid = value?.isFinite == true
+            return [
+                "key": key,
+                "readable": valid,
+                "value": valid ? (value! as Any) : (NSNull() as Any)
+            ]
+        }
+        let fanRows: [[String: Any]] = fans.map { fan in
+            [
+                "index": fan.id,
+                "actualRPM": fan.actualValid ? (fan.actual as Any) : (NSNull() as Any),
+                "minimumRPM": fan.limitsValid ? (fan.min as Any) : (NSNull() as Any),
+                "maximumRPM": fan.limitsValid ? (fan.max as Any) : (NSNull() as Any),
+                "targetRPM": fan.target > 0 ? (fan.target as Any) : (NSNull() as Any),
+                "actualValid": fan.actualValid,
+                "limitsValid": fan.limitsValid
+            ]
+        }
+        let settingRows: [[String: Any]] = settings.enumerated().map { index, setting in
+            [
+                "fanIndex": index,
+                "mode": setting.mode,
+                "modeName": setting.mode == 0 ? "auto" : setting.mode == 1 ? "manual" : "curve",
+                "requestedRPM": setting.rpm.isFinite ? (setting.rpm as Any) : (NSNull() as Any),
+                "sensor": setting.sensor,
+                "curvePercent": setting.curve
+            ]
+        }
+        let temperatureRows: [String: Any] = temps.mapValues { value in
+            value.isFinite ? (value as Any) : (NSNull() as Any)
+        }
+        let missingKeys = keyStates.filter { ($0["readable"] as? Bool) != true }.compactMap { $0["key"] as? String }
+
+        var architecture = "unknown"
+        #if arch(x86_64)
+        architecture = "x86_64"
+        #elseif arch(arm64)
+        architecture = "arm64"
+        #endif
+
+        let report: [String: Any] = [
+            "schemaVersion": 1,
+            "generatedAt": ISO8601DateFormatter().string(from: Date()),
+            "app": [
+                "name": "FanControl",
+                "version": appVersion,
+                "sourceVersion": sourceVersion,
+                "processUptimeSeconds": ProcessInfo.processInfo.systemUptime
+            ],
+            "system": [
+                "macOS": ProcessInfo.processInfo.operatingSystemVersionString,
+                "macOSBuild": (sysctlString("kern.osversion") as Any?) ?? NSNull(),
+                "modelIdentifier": (sysctlString("hw.model") as Any?) ?? NSNull(),
+                "cpuModel": (sysctlString("machdep.cpu.brand_string") as Any?) ?? NSNull(),
+                "logicalCPUCount": ProcessInfo.processInfo.processorCount,
+                "architecture": architecture
+            ],
+            "telemetry": [
+                "source": "AppleSMC direct key reads",
+                "smcConnection": "available",
+                "lastRefreshAt": lastRefreshAt == Date.distantPast
+                    ? (NSNull() as Any) : (ISO8601DateFormatter().string(from: lastRefreshAt) as Any),
+                "cpuMaxFromTCKeysCelsius": cpuMax > 0 ? (cpuMax as Any) : (NSNull() as Any),
+                "temperaturesCelsius": temperatureRows,
+                "fanCountFromSMC": smc.read("FNum").map { $0 as Any } ?? NSNull(),
+                "fans": fanRows,
+                "smcKeyReadStatus": keyStates,
+                "unreadableSMCKeys": missingKeys
+            ],
+            "control": [
+                "settings": settingRows,
+                "lastIndependentVerification": check.isEmpty ? (NSNull() as Any) : (check as Any)
+            ],
+            "diagnosticEvents": diagnosticEvents,
+            "privacy": [
+                "hostnameIncluded": false,
+                "serialNumbersIncluded": false,
+                "userPathsIncluded": false,
+                "credentialsIncluded": false,
+                "independentPowermetricsNotAutomaticallyCollected": true
+            ]
+        ]
+
+        guard JSONSerialization.isValidJSONObject(report) else {
+            throw NSError(domain: "FanControlDiagnostics", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Не вдалося сформувати коректний JSON-звіт."])
+        }
+        return try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+    }
 
     init(_ smc: SMC) {
         self.smc = smc
@@ -138,6 +259,7 @@ final class Model: ObservableObject {
         let saved = load("current") ?? []
         settings = FanControlCore.normalizedSettings(saved, fanCount: count)
         refresh()
+        recordDiagnosticEvent("FanControl запущено; SMC-з'єднання активне")
     }
 
     private func save(_ s: [FanSetting], _ name: String) {
@@ -154,13 +276,18 @@ final class Model: ObservableObject {
             return s
         }
     }
-    func saveCustom() { save(settings, "custom"); message = "Профіль збережено" }
+    func saveCustom() {
+        save(settings, "custom")
+        recordDiagnosticEvent("Користувацький профіль збережено")
+        message = "Профіль збережено"
+    }
     func loadCustom() {
         if let s = load("custom"), s.count == fans.count { settings = s }
         else { message = "Збереженого профілю ще немає" }
     }
 
     func refresh() {
+        lastRefreshAt = Date()
         // Re-read every known sensor each cycle. Missing/invalid readings are removed,
         // never retained as stale values or replaced with invented temperatures.
         let readings = Dictionary(uniqueKeysWithValues: sensors.compactMap { key, _ -> (String, Double)? in
@@ -223,11 +350,13 @@ final class Model: ObservableObject {
 
     // Independent cross-check: Apple's powermetrics versus live AppleSMC reads.
     func verify() {
+        recordDiagnosticEvent("Запущено незалежну перевірку powermetrics")
         var error: NSDictionary?
         let script = "do shell script \"/usr/bin/powermetrics --samplers smc -n 1 -i 1000\" with administrator privileges"
         let output = NSAppleScript(source: script)?.executeAndReturnError(&error).stringValue ?? ""
         if let error {
             check = "Не вдалося запустити powermetrics: \(error[NSAppleScript.errorMessage] ?? error)"
+            recordDiagnosticEvent("Помилка незалежної перевірки powermetrics")
             return
         }
         guard let system = FanControlCore.parsePowermetrics(output) else {
@@ -270,6 +399,7 @@ final class Model: ObservableObject {
             lines.append("Кількість/доступність RPM не дозволяє надійно зіставити значення: powermetrics=\(system.fanRPM.count), FanControl=\(fans.filter { $0.actualValid }.count) доступних із \(fans.count).")
         }
         check = lines.joined(separator: "\n")
+        recordDiagnosticEvent("Незалежну перевірку powermetrics завершено")
     }
 
     var cpuMax: Double { temps.filter { $0.key.hasPrefix("TC") && $0.value < 120 }.values.max() ?? 0 }
@@ -667,6 +797,91 @@ private enum UpdateError: LocalizedError {
     }
 }
 
+struct DiagnosticReportCard: View {
+    @ObservedObject var m: Model
+    @State private var tokenInput = ""
+    @State private var tokenSaved = GitHubReportTokenStore.hasToken
+    @State private var uploading = false
+    @State private var status = ""
+    @State private var uploadedURL: URL?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("Діагностика").font(.headline)
+                Spacer()
+                Text(tokenSaved ? "GitHub підключено" : "Потрібне підключення")
+                    .font(.caption).foregroundColor(tokenSaved ? .green : .orange)
+            }
+            if !tokenSaved {
+                SecureField("Fine-grained token (github_pat_…)", text: $tokenInput)
+                    .textFieldStyle(.roundedBorder)
+                Button("Зберегти токен у Keychain") {
+                    do {
+                        try GitHubReportTokenStore.save(tokenInput)
+                        tokenInput = ""
+                        tokenSaved = true
+                        status = "Токен збережено в macOS Keychain."
+                    } catch {
+                        status = error.localizedDescription
+                    }
+                }
+                .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Link("Створити Fine-grained token на GitHub",
+                     destination: URL(string: "https://github.com/settings/personal-access-tokens/new")!)
+                Text("Доступ лише до FanControl-Reports: Contents = Read and write. Інші репозиторії не вибирай.")
+                    .font(.caption).foregroundColor(.secondary)
+            } else {
+                Text("Токен зберігається лише в macOS Keychain. У звіт він не потрапляє.")
+                    .font(.caption).foregroundColor(.secondary)
+                Button("Замінити токен") {
+                    tokenSaved = false
+                    tokenInput = ""
+                    status = "Введи новий Fine-grained token. Старий буде замінено після збереження."
+                }
+            }
+            Button(uploading ? "Надсилаю звіт…" : "Створити звіт і відправити на GitHub") {
+                uploadReport()
+            }
+            .disabled(uploading || !tokenSaved)
+            if uploading { ProgressView().controlSize(.small) }
+            if !status.isEmpty {
+                Text(status).font(.caption).textSelection(.enabled)
+            }
+            if let uploadedURL {
+                Link("Відкрити звіт у приватному GitHub", destination: uploadedURL)
+                    .font(.caption)
+            }
+            Text("Надсилаються показники FanControl, стани читання SMC, налаштування та останні події. Серійні номери, ім'я Mac, домашні шляхи й токени не збираються.")
+                .font(.caption2).foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
+    }
+
+    private func uploadReport() {
+        guard !uploading else { return }
+        do {
+            let report = try m.makeDiagnosticReportData()
+            uploading = true
+            status = "Формую та надсилаю діагностичний звіт…"
+            uploadedURL = nil
+            GitHubReportUploader.upload(report) { result in
+                uploading = false
+                switch result {
+                case .success(let url):
+                    uploadedURL = url
+                    status = "Звіт успішно завантажено до приватного репозиторію."
+                case .failure(let error):
+                    status = "Не вдалося надіслати звіт: \(error.localizedDescription)"
+                }
+            }
+        } catch {
+            status = "Не вдалося сформувати звіт: \(error.localizedDescription)"
+        }
+    }
+}
+
 struct UpdateCard: View {
     @StateObject private var updater = Updater()
     var body: some View {
@@ -707,6 +922,7 @@ struct ContentView: View {
                     ForEach(m.fans) { f in fanCard(f, $m.settings[f.id]) }
                 }
                 Options(m: m)
+                DiagnosticReportCard(m: m)
                 UpdateCard()
                 if !m.message.isEmpty { Text(m.message).foregroundColor(.orange) }
             } }.frame(width: 390)
