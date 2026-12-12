@@ -80,6 +80,11 @@ HELPER_LABEL="__HELPER_LABEL__"
 APP_BUNDLE_NAME="__APP_BUNDLE_NAME__"
 APP_DISPLAY_NAME="__APP_DISPLAY_NAME__"
 EXPECTED_BUNDLE_ID="__BUNDLE_ID__"
+if [ "$HELPER_LABEL" = "local.fancontrol.test.helper" ] \
+   && launchctl print system/local.fancontrol.helper >/dev/null 2>&1; then
+  echo "Спочатку зупиніть production helper. Тестовий helper не можна запускати паралельно." >&2
+  exit 1
+fi
 mkdir -p "$BASE/Backups"
 STAGE="$(mktemp -d "$BASE/.update.XXXXXX")"
 chmod 700 "$STAGE"
