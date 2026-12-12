@@ -2,7 +2,12 @@
 # Створює FanControl.app поруч із main.swift
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION="$(tr -d '[:space:]' < version.txt)"
+if [ -f version.txt ]; then
+  VERSION="$(tr -d '[:space:]' < version.txt)"
+else
+  # Compatibility path for the original 1.1 updater, which downloads only main.swift and build.sh.
+  VERSION="$(sed -n 's/^let sourceVersion = "\\([^"]*\\)".*/\\1/p' main.swift | head -1)"
+fi
 if ! [[ "$VERSION" =~ ^[0-9]+([.][0-9]+){1,3}$ ]]; then
   echo "Некоректна версія у version.txt: $VERSION"; exit 1
 fi
@@ -19,7 +24,7 @@ if ! xcrun swiftc -O main.swift -o FanControl.bin > build-log.txt 2>&1; then
 fi
 mkdir -p "$APP/Contents/MacOS"
 mv FanControl.bin "$APP/Contents/MacOS/FanControl"
-cat > "$APP/Contents/Info.plist" << 'PLIST'
+cat > "$APP/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>FanControl</string>
@@ -156,7 +161,7 @@ fi
 echo "Встановлення (потрібне підтвердження адміністратора)..."
 HELPER=/Library/PrivilegedHelperTools/local.fancontrol.helper
 PLIST=/Library/LaunchDaemons/local.fancontrol.helper.plist
-[ -n "$NEED_AUTH" ] && sudo -v
+[ -n "${NEED_AUTH:-}" ] && sudo -v
 pkill -x FanControl || true
 sudo launchctl bootout system "$PLIST" 2>/dev/null || true
 sudo mkdir -p /Library/PrivilegedHelperTools "/Library/Application Support/FanControl"
