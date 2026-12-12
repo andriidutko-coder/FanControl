@@ -490,9 +490,21 @@ final class Model: ObservableObject {
         send(out)
     }
     private func send(_ rpm: [Double]) {
+        #if FANCONTROL_TESTING
+        // A test GUI must never write to the production command channel.
+        // Until its dedicated privileged helper is explicitly installed, keep the test UI read-only.
+        guard FileManager.default.fileExists(atPath: helperPath) else { return }
+        #endif
         let data = try? JSONEncoder().encode(Command(time: Date().timeIntervalSince1970, rpm: rpm))
-        do { try data?.write(to: URL(fileURLWithPath: commandPath), options: .atomic) }
-        catch { message = "Сервіс не встановлено. Запустіть bash build.sh" }
+        do {
+            try FileManager.default.createDirectory(
+                at: URL(fileURLWithPath: supportDir),
+                withIntermediateDirectories: true
+            )
+            try data?.write(to: URL(fileURLWithPath: commandPath), options: .atomic)
+        } catch {
+            message = "Не вдалося записати команду вентиляторам: \(error.localizedDescription)"
+        }
     }
     func restoreAuto() { send(fans.map { _ in 0 }) }
 }
