@@ -1,12 +1,6 @@
 name: Build and publish FanControl release
 
 on:
-  pull_request:
-    paths:
-      - main.swift
-      - build.sh
-      - version.txt
-      - .github/workflows/release.yml
   push:
     branches:
       - main
