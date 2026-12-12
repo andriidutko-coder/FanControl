@@ -545,10 +545,13 @@ final class Model: ObservableObject {
 // MARK: - Інтерфейс
 
 // Палітра «алюміній і повітря»: графіт, холодний блакитний, тепло лише для нагріву
-let bg = Color(red: 0.11, green: 0.13, blue: 0.16)
-let panel = Color(red: 0.16, green: 0.19, blue: 0.23)
-let air = Color(red: 0.45, green: 0.76, blue: 0.95)
-func heat(_ t: Double) -> Color { t < 60 ? air : t < 80 ? .yellow : Color(red: 1, green: 0.42, blue: 0.35) }
+let bg = Color(red: 0.055, green: 0.075, blue: 0.12)
+let panel = Color(red: 0.105, green: 0.135, blue: 0.20)
+let air = Color(red: 0.28, green: 0.78, blue: 1.0)
+let violet = Color(red: 0.60, green: 0.48, blue: 1.0)
+let mint = Color(red: 0.25, green: 0.88, blue: 0.68)
+let amber = Color(red: 1.0, green: 0.68, blue: 0.30)
+func heat(_ t: Double) -> Color { t < 60 ? mint : t < 80 ? amber : Color(red: 1, green: 0.34, blue: 0.40) }
 
 final class Spin: ObservableObject { @Published var angle = 0.0 }
 
@@ -624,24 +627,12 @@ struct CurveEditor: View {
 
 struct Options: View {
     let m: Model
-    @AppStorage("menu") private var menu = 0
     @AppStorage("autoPower") private var autoPower = false
     @State private var login = FileManager.default.fileExists(atPath: agentURL.path)
     @State private var loginStatus = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            settingRow("Пункт у менюбарі", subtitle: "Що показувати біля годинника") {
-                Picker("Пункт у менюбарі", selection: $menu) {
-                    Text("Температура").tag(0)
-                    Text("Оберти").tag(1)
-                    Text("Обидва").tag(2)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 260)
-            }
-            Divider().overlay(Color.white.opacity(0.08))
             Toggle(isOn: $autoPower) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Профіль живлення")
@@ -1133,25 +1124,42 @@ struct ContentView: View {
             }
             .padding(.top, 18)
             .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 245)
-            .background(Color.black.opacity(0.12))
+            .background(LinearGradient(colors: [Color(red: 0.07, green: 0.10, blue: 0.18), Color(red: 0.10, green: 0.08, blue: 0.19)], startPoint: .topLeading, endPoint: .bottomTrailing))
         } detail: {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    pageHeader
-                    pageContent
-                    if !m.message.isEmpty {
-                        Label(m.message, systemImage: "exclamationmark.triangle")
-                            .font(.callout).foregroundStyle(.orange)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
-                            .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+            Group {
+                if currentPage == .overview {
+                    VStack(alignment: .leading, spacing: 18) {
+                        pageHeader
+                        pageContent
+                        if !m.message.isEmpty {
+                            Label(m.message, systemImage: "exclamationmark.triangle")
+                                .font(.callout).foregroundStyle(.orange)
+                                .padding(12)
+                                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                    }
+                    .padding(24)
+                    .frame(maxWidth: 1040, maxHeight: .infinity, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, alignment: .top)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            pageHeader
+                            pageContent
+                            if !m.message.isEmpty {
+                                Label(m.message, systemImage: "exclamationmark.triangle")
+                                    .font(.callout).foregroundStyle(.orange)
+                                    .padding(12)
+                                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                            }
+                        }
+                        .padding(24)
+                        .frame(maxWidth: 1040, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .top)
                     }
                 }
-                .padding(24)
-                .frame(maxWidth: 1040, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .top)
             }
-            .background(LinearGradient(colors: [bg, Color(red: 0.07, green: 0.08, blue: 0.10)],
+            .background(LinearGradient(colors: [bg, Color(red: 0.10, green: 0.08, blue: 0.19)],
                                        startPoint: .topLeading, endPoint: .bottomTrailing))
         }
         .navigationSplitViewStyle(.balanced)
@@ -1198,30 +1206,67 @@ struct ContentView: View {
     }
 
     private var overviewPage: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
-                metricCard(title: "Температура CPU",
+                metricCard(title: "Температура процесора",
                            value: m.cpuMax > 5 ? "\(Int(m.cpuMax))°" : "—",
-                           detail: "Максимум із доступних TC-датчиків",
+                           detail: "Поточний максимум датчиків CPU",
                            color: heat(m.cpuMax))
-                metricCard(title: "Вентилятори",
-                           value: "\(m.fans.filter { $0.actualValid }.count)/\(m.fans.count)",
-                           detail: "Доступні показники RPM",
-                           color: air)
+                systemHealthCard
             }
-            overview
             VStack(alignment: .leading, spacing: 12) {
-                sectionTitle("Охолодження", subtitle: "Поточні оберти та активний режим")
+                sectionTitle("Охолодження зараз", subtitle: "Фактична швидкість і режим керування")
                 if m.fans.isEmpty {
-                    emptyState("Вентилятори не знайдені", detail: "AppleSMC не повернула коректне значення FNum.")
+                    emptyState("Вентилятори не знайдені", detail: "AppleSMC не повернула дані про вентилятори.")
                 } else {
-                    ForEach(m.fans) { fan in
-                        fanSummary(fan)
-                    }
+                    ForEach(m.fans) { fan in fanSummary(fan) }
                 }
             }
             .card()
         }
+    }
+
+    private var healthChecks: [(String, String, Bool)] {
+        let cpuOK = m.cpuMax > 5 && m.cpuMax < 125
+        let smcOK = !m.fans.isEmpty || !m.temps.isEmpty
+        let rpmOK = !m.fans.isEmpty && m.fans.allSatisfy { $0.actualValid && $0.actual >= 0 && $0.actual <= 20000 }
+        let limitsOK = !m.fans.isEmpty && m.fans.allSatisfy { $0.limitsValid && $0.max > $0.min }
+        return [
+            ("Зв'язок з AppleSMC", smcOK ? "Активний" : "Немає зв'язку", smcOK),
+            ("Датчики процесора", cpuOK ? "Показники отримуються" : "Немає коректних даних", cpuOK),
+            ("Обертання вентиляторів", rpmOK ? "Показники в нормі" : "Є недоступні показники", rpmOK),
+            ("Межі швидкості", limitsOK ? "Зчитані коректно" : "Потрібна перевірка", limitsOK)
+        ]
+    }
+
+    private var systemHealthCard: some View {
+        let allOK = healthChecks.allSatisfy { $0.2 }
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Image(systemName: allOK ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                    .font(.title2).foregroundStyle(allOK ? mint : amber)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(allOK ? "Система справна" : "Потрібна увага")
+                        .font(.headline).foregroundStyle(allOK ? mint : amber)
+                    Text("Експрес-перевірка обладнання")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            ForEach(Array(healthChecks.enumerated()), id: \.offset) { _, check in
+                HStack(spacing: 7) {
+                    Image(systemName: check.2 ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .foregroundStyle(check.2 ? mint : amber)
+                    Text(check.0).font(.caption)
+                    Spacer(minLength: 4)
+                    Text(check.1).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
+        .padding(16)
+        .background(LinearGradient(colors: [panel, violet.opacity(0.12)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(violet.opacity(0.24)))
     }
 
     private var coolingPage: some View {
@@ -1307,26 +1352,6 @@ struct ContentView: View {
             }
             .card()
         }
-    }
-
-    private var overview: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionTitle("Історія системи", subtitle: "Температура та швидкість вентиляторів")
-            VStack(alignment: .leading, spacing: 8) {
-                Text("CPU · °C").font(.caption).foregroundStyle(.secondary)
-                Graph(values: m.history.map { $0.temp }.filter { $0 > 0 },
-                      top: 105, color: heat(m.cpuMax))
-                    .frame(height: 72)
-                Divider().overlay(Color.white.opacity(0.07))
-                Text("Оберти · RPM").font(.caption).foregroundStyle(.secondary)
-                Graph(values: m.history.map { $0.rpm }.filter { $0 > 0 },
-                      top: m.fans.map { $0.max }.filter { $0 > 0 }.max() ?? 6000, color: air)
-                    .frame(height: 72)
-                Text("Графіки мають окремі шкали. Нові значення праворуч.")
-                    .font(.caption2).foregroundStyle(.tertiary)
-            }
-        }
-        .card()
     }
 
     private func metricCard(title: String, value: String, detail: String, color: Color) -> some View {
@@ -1563,11 +1588,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func tick() {
         model.refresh()
-        let mode = UserDefaults.standard.integer(forKey: "menu")
         let t = model.cpuMax > 5 ? "\(Int(model.cpuMax))°" : "—°"
-        let validRPM = model.fans.filter { $0.actualValid }.map { $0.actual }
-        let r = validRPM.max().map { "\(Int($0))" } ?? "—"
-        item.button?.title = " " + (mode == 0 ? t : mode == 1 ? r : t + " " + r)
+        item.button?.title = " " + t
         item.button?.toolTip = model.fans.map {
             $0.actualValid ? "\(Int($0.actual)) об/хв" : "F\($0.id)Ac: немає даних"
         }.joined(separator: ", ")
