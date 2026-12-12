@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - main.swift
+      - FanControlCore.swift
+      - Tests/**
       - build.sh
       - version.txt
       - .github/workflows/**
@@ -27,6 +29,11 @@ jobs:
             echo "Version mismatch: version.txt=$VERSION main.swift=$SOURCE_VERSION" >&2
             exit 1
           fi
+
+      - name: Run fan control core tests
+        run: |
+          swiftc -O FanControlCore.swift Tests/FanControlCoreTests.swift -o /tmp/fancontrol-core-tests
+          /tmp/fancontrol-core-tests
 
       - name: Compile and package Intel build
         run: bash build.sh --package
