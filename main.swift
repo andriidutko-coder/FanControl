@@ -232,6 +232,7 @@ final class Model: ObservableObject {
                 "buildVariant": isTestBuild ? "test-isolated" : "production",
                 "version": appVersion,
                 "sourceVersion": sourceVersion,
+                "launchedAt": ISO8601DateFormatter().string(from: appLaunchDate),
                 "appUptimeSeconds": max(0, Date().timeIntervalSince(appLaunchDate)),
                 "systemUptimeSeconds": ProcessInfo.processInfo.systemUptime
             ],
@@ -246,7 +247,7 @@ final class Model: ObservableObject {
             "telemetry": [
                 "source": "AppleSMC direct key reads",
                 "smcConnection": "available",
-                "systemHelperInstalled": FileManager.default.fileExists(atPath: helperPath),
+                "helperExecutablePresent": FileManager.default.fileExists(atPath: helperPath),
                 "launchDaemonPlistPresent": FileManager.default.fileExists(atPath: daemonPlistPath),
                 "helperLabel": helperLabel,
                 "isolatedTestBuild": isTestBuild,
@@ -756,7 +757,7 @@ final class Updater: ObservableObject {
         let extraction = cache.appendingPathComponent("extracted-\(UUID().uuidString)", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: extraction, withIntermediateDirectories: true)
-            try run("/usr/bin/ditto", ["-x", "-k", zipURL.path, extraction.path])
+            _ = try run("/usr/bin/ditto", ["-x", "-k", zipURL.path, extraction.path])
             let appURL = extraction.appendingPathComponent("FanControl.app", isDirectory: true)
             guard FileManager.default.fileExists(atPath: appURL.appendingPathComponent("Contents/MacOS/FanControl").path),
                   let bundle = Bundle(url: appURL),
