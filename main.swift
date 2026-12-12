@@ -91,7 +91,9 @@ final class SMC {
 
 struct Fan: Identifiable {
     let id: Int
-    var actual = 0.0, min = 0.0, max = 1.0, target = 0.0
+    var actual = 0.0, min = 0.0, max = 0.0, target = 0.0
+    var actualValid = false
+    var limitsValid = false
 }
 
 let sensors: [(String, String)] = [
@@ -111,7 +113,7 @@ final class Model: ObservableObject {
     @Published var temps: [String: Double] = [:]
     @Published var settings: [FanSetting] = [] { didSet { save(settings, "current"); apply() } }
     @Published var message = ""
-    let keys: [String]
+    @Published var keys: [String] = []
     @Published var history: [Sample] = []
     @Published var check = ""
     var sleeping = false
@@ -122,10 +124,15 @@ final class Model: ObservableObject {
 
     init(_ smc: SMC) {
         self.smc = smc
-        keys = sensors.map { $0.0 }.filter { $0 == "CPU" || (smc.read($0).map { $0 > 5 && $0 < 125 } ?? false) }
-        let count = Int(smc.read("FNum") ?? 0)
-        fans = (0..<count).map {
-            Fan(id: $0, min: smc.read("F\($0)Mn") ?? 1200, max: smc.read("F\($0)Mx") ?? 5500)
+        let countValue = smc.read("FNum") ?? 0
+        let count = countValue.isFinite && countValue >= 0 && countValue <= 8 ? Int(countValue) : 0
+        fans = (0..<count).map { index in
+            let minimum = smc.read("F\\(index)Mn")
+            let maximum = smc.read("F\\(index)Mx")
+            let valid = minimum.map { $0.isFinite && $0 >= 0 } == true
+                && maximum.map { $0.isFinite && $0 >= 0 } == true
+                && (maximum ?? -1) >= (minimum ?? 0)
+            return Fan(id: index, min: minimum ?? 0, max: maximum ?? 0, limitsValid: valid)
         }
         let saved = load("current") ?? []
         settings = FanControlCore.normalizedSettings(saved, fanCount: count)
@@ -153,10 +160,27 @@ final class Model: ObservableObject {
     }
 
     func refresh() {
-        for k in keys where k != "CPU" { temps[k] = smc.read(k).flatMap { $0 > 5 && $0 < 125 ? $0 : nil } }
+        // Re-read every known sensor each cycle. Missing/invalid readings are removed,
+        // never retained as stale values or replaced with invented temperatures.
+        let readings = Dictionary(uniqueKeysWithValues: sensors.compactMap { key, _ -> (String, Double)? in
+            guard key != "CPU", let value = smc.read(key),
+                  value.isFinite, value > 5, value < 125 else { return nil }
+            return (key, value)
+        })
+        temps = readings
+        keys = ["CPU"] + sensors.map { $0.0 }.filter { $0 != "CPU" && readings[$0] != nil }
         temps["CPU"] = cpuMax > 0 ? cpuMax : nil
-        for i in fans.indices { fans[i].actual = smc.read("F\(i)Ac") ?? 0 }
-        let rpm = fans.map { $0.actual }.max() ?? 0
+
+        for i in fans.indices {
+            if let value = smc.read("F\\(i)Ac"), value.isFinite, value >= 0, value <= 20000 {
+                fans[i].actual = value
+                fans[i].actualValid = true
+            } else {
+                fans[i].actual = 0
+                fans[i].actualValid = false
+            }
+        }
+        let rpm = fans.filter { $0.actualValid }.map { $0.actual }.max() ?? 0
         history.append(Sample(temp: cpuMax, rpm: rpm))
         if history.count > 1800 { history.removeFirst() }
         automate()
@@ -247,6 +271,10 @@ final class Model: ObservableObject {
         var out: [Double] = []
         for fan in fans {
             let setting = settings[fan.id]
+            guard fan.limitsValid else {
+                out.append(0)
+                continue
+            }
             guard var target = FanControlCore.targetRPM(
                 setting: setting,
                 minimum: fan.min,
@@ -655,7 +683,10 @@ struct ContentView: View {
         HStack(alignment: .top, spacing: 16) {
             ScrollView { VStack(spacing: 16) {
                 presets
-                if m.settings.count == m.fans.count {
+                if m.fans.isEmpty {
+                    Text("AppleSMC не повідомила кількість вентиляторів (FNum). Показники RPM та керування недоступні.")
+                        .font(.callout).foregroundColor(.orange).card()
+                } else if m.settings.count == m.fans.count {
                     ForEach(m.fans) { f in fanCard(f, $m.settings[f.id]) }
                 }
                 Options(m: m)
@@ -698,6 +729,8 @@ struct ContentView: View {
 
             Text("Температура CPU · останні \(max(m.history.count / 30, 1)) хв")
                 .font(.callout).foregroundColor(.secondary)
+            Text("Джерело температур та RPM: AppleSMC · пряме читання ключів")
+                .font(.caption).foregroundColor(.secondary)
             Graph(values: m.history.map { $0.temp }.filter { $0 > 0 }, top: 105, color: heat(m.cpuMax))
                 .frame(height: 64)
 
@@ -706,7 +739,7 @@ struct ContentView: View {
                 Spacer()
                 Text("RPM").foregroundColor(.secondary)
             }.font(.callout)
-            Graph(values: m.history.map { $0.rpm }, top: m.fans.map { $0.max }.max() ?? 6000, color: air)
+            Graph(values: m.history.map { $0.rpm }.filter { $0 > 0 }, top: m.fans.map { $0.max }.filter { $0 > 0 }.max() ?? 6000, color: air)
                 .frame(height: 64)
             Text("На кожному графіку власна шкала. Зліва раніше, справа зараз.")
                 .font(.caption).foregroundColor(.secondary)
@@ -722,7 +755,10 @@ struct ContentView: View {
     func row(_ k: String) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 2) {
                 Text(label(k))
+                Text("AppleSMC key: \(k)").font(.caption2).foregroundColor(.secondary)
+            }
                 Text("AppleSMC key: \\(k)").font(.caption2).foregroundColor(.secondary)
             }
             Spacer()
@@ -752,24 +788,31 @@ struct ContentView: View {
                 }.frame(width: 92, height: 92)
                 VStack(alignment: .leading) {
                     Text("Вентилятор \(f.id + 1)").foregroundColor(.secondary)
-                    Text("\(Int(f.actual)) об/хв").font(.system(size: 30, weight: .medium, design: .rounded)).monospacedDigit()
+                    Text(f.actualValid ? "\(Int(f.actual)) об/хв" : "Немає даних F\(f.id)Ac")
+                        .font(.system(size: f.actualValid ? 30 : 16, weight: .medium, design: .rounded)).monospacedDigit()
                 }
                 Spacer()
             }
-            Text(f.target > 0 ? "Ціль \(Int(f.target)), фактично \(Int(f.actual)) об/хв" : "Обертами керує macOS")
+            Text(!f.actualValid ? "Немає підтверджених обертів із AppleSMC" :
+                 f.target > 0 ? "Ціль \(Int(f.target)), фактично \(Int(f.actual)) об/хв" : "Обертами керує macOS")
                 .font(.callout).foregroundColor(.secondary)
-            Picker("", selection: s.mode) {
-                Text("Авто").tag(0); Text("Фіксовані").tag(1); Text("За датчиком").tag(2)
-            }.pickerStyle(.segmented).labelsHidden()
-            if s.wrappedValue.mode == 1 {
-                Slider(value: s.rpm, in: f.min...Swift.max(f.max, f.min + 1))
-                Text("Ціль: \(Int(s.wrappedValue.rpm)) об/хв")
-            }
-            if s.wrappedValue.mode == 2 {
-                Picker("Датчик", selection: s.sensor) {
-                    ForEach(m.keys, id: \.self) { Text(label($0)).tag($0) }
+            if f.limitsValid {
+                Picker("", selection: s.mode) {
+                    Text("Авто").tag(0); Text("Фіксовані").tag(1); Text("За датчиком").tag(2)
+                }.pickerStyle(.segmented).labelsHidden()
+                if s.wrappedValue.mode == 1 {
+                    Slider(value: s.rpm, in: f.min...Swift.max(f.max, f.min + 1))
+                    Text("Ціль: \(Int(s.wrappedValue.rpm)) об/хв")
                 }
-                CurveEditor(values: s.curve)
+                if s.wrappedValue.mode == 2 {
+                    Picker("Датчик", selection: s.sensor) {
+                        ForEach(m.keys, id: \.self) { Text(label($0) + " · " + $0).tag($0) }
+                    }
+                    CurveEditor(values: s.curve)
+                }
+            } else {
+                Text("Керування недоступне: AppleSMC не надала достовірні F\(f.id)Mn / F\(f.id)Mx.")
+                    .font(.caption).foregroundColor(.orange)
             }
         }.card()
     }
