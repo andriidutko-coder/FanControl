@@ -489,11 +489,32 @@ final class Model: ObservableObject {
         for i in fans.indices { fans[i].target = out[i] }
         send(out)
     }
+    #if FANCONTROL_TESTING
+    private func productionHelperIsLoaded() -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = ["print", "system/local.fancontrol.helper"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            // Fail closed: if helper state cannot be checked, do not issue test commands.
+            return true
+        }
+    }
+    #endif
+
     private func send(_ rpm: [Double]) {
         #if FANCONTROL_TESTING
-        // A test GUI must never write to the production command channel.
-        // Until its dedicated privileged helper is explicitly installed, keep the test UI read-only.
+        // The test GUI has its own command file and helper. Never compete with production v1.3.
         guard FileManager.default.fileExists(atPath: helperPath) else { return }
+        guard !productionHelperIsLoaded() else {
+            message = "Тестове керування заблоковане: системний helper стабільної версії ще завантажений."
+            return
+        }
         #endif
         let data = try? JSONEncoder().encode(Command(time: Date().timeIntervalSince1970, rpm: rpm))
         do {
