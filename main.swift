@@ -1620,7 +1620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.title = appDisplayName
         window.contentView = NSHostingView(rootView: ContentView(m: model, spin: spin))
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 780, height: 620)
+        window.minSize = NSSize(width: 860, height: 640)
         window.appearance = NSAppearance(named: .darkAqua)
         window.center()
 
