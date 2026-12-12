@@ -624,26 +624,95 @@ struct CurveEditor: View {
 
 struct Options: View {
     let m: Model
-    @AppStorage("menu") var menu = 0
-    @AppStorage("autoPower") var autoPower = false
+    @AppStorage("menu") private var menu = 0
+    @AppStorage("autoPower") private var autoPower = false
     @State private var login = FileManager.default.fileExists(atPath: agentURL.path)
+    @State private var loginStatus = ""
+
     var body: some View {
-        VStack(alignment: .leading) {
-            Picker("У меню", selection: $menu) {
-                Text("Температура").tag(0); Text("Оберти").tag(1); Text("Обидва").tag(2)
+        VStack(alignment: .leading, spacing: 16) {
+            settingRow("Пункт у менюбарі", subtitle: "Що показувати біля годинника") {
+                Picker("Пункт у менюбарі", selection: $menu) {
+                    Text("Температура").tag(0)
+                    Text("Оберти").tag(1)
+                    Text("Обидва").tag(2)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 260)
             }
-            Toggle("Батарея: тихо, зарядка: прохолода", isOn: $autoPower)
-            Toggle("Запускати при вході", isOn: $login).onChange(of: login) { on in setLogin(on) }
-        }.frame(maxWidth: .infinity, alignment: .leading).card()
+            Divider().overlay(Color.white.opacity(0.08))
+            Toggle(isOn: $autoPower) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Профіль живлення")
+                    Text("Тихіше від батареї, активніше під час заряджання")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Divider().overlay(Color.white.opacity(0.08))
+            Toggle(isOn: $login) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Запускати разом із macOS")
+                    Text("Автоматичний запуск після входу в систему")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !loginStatus.isEmpty {
+                Text(loginStatus).font(.caption).foregroundStyle(loginStatus.hasPrefix("Не вдалося") ? .orange : .secondary)
+            }
+        }
+        .padding(18)
+        .background(panel, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.07)))
+        .onChange(of: login) { _, enabled in
+            if let error = setLogin(enabled) {
+                login = !enabled
+                loginStatus = "Не вдалося змінити автозапуск: \(error)"
+            } else {
+                loginStatus = enabled ? "Автозапуск увімкнено." : "Автозапуск вимкнено."
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func settingRow<Content: View>(_ title: String, subtitle: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.headline)
+            Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            content()
+        }
     }
 }
 let agentURL = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/LaunchAgents/\(agentLabel).plist")
-func setLogin(_ on: Bool) {
-    guard on else { try? FileManager.default.removeItem(at: agentURL); return }
-    try? FileManager.default.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let plist: NSDictionary = ["Label": agentLabel, "RunAtLoad": true, "AbandonProcessGroup": true, "ProgramArguments": [Bundle.main.executablePath!]]
-    plist.write(to: agentURL, atomically: true)
+func setLogin(_ on: Bool) -> String? {
+    do {
+        if !on {
+            if FileManager.default.fileExists(atPath: agentURL.path) {
+                try FileManager.default.removeItem(at: agentURL)
+            }
+            return nil
+        }
+        try FileManager.default.createDirectory(
+            at: agentURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        guard let executable = Bundle.main.executablePath else {
+            return "Не знайдено виконуваний файл програми."
+        }
+        let plist: NSDictionary = [
+            "Label": agentLabel,
+            "RunAtLoad": true,
+            "AbandonProcessGroup": true,
+            "ProgramArguments": [executable]
+        ]
+        guard plist.write(to: agentURL, atomically: true) else {
+            return "macOS не змогла записати LaunchAgent."
+        }
+        return nil
+    } catch {
+        return error.localizedDescription
+    }
 }
 
 let sourceVersion = "1.4"
@@ -1001,149 +1070,437 @@ struct UpdateCard: View {
     }
 }
 
-struct ContentView: View {
-    @ObservedObject var m: Model
-    let spin: Spin
+private enum FanControlPage: String, CaseIterable, Identifiable {
+    case overview = "Огляд"
+    case cooling = "Вентилятори"
+    case sensors = "Датчики"
+    case diagnostics = "Діагностика"
+    case settings = "Налаштування"
 
-    var body: some View {
-        HStack(alignment: .top, spacing: 16) {
-            ScrollView { VStack(spacing: 16) {
-                presets
-                if m.fans.isEmpty {
-                    Text("AppleSMC не повідомила кількість вентиляторів (FNum). Показники RPM та керування недоступні.")
-                        .font(.callout).foregroundColor(.orange).card()
-                } else if m.settings.count == m.fans.count {
-                    ForEach(m.fans) { f in fanCard(f, $m.settings[f.id]) }
-                }
-                Options(m: m)
-                DiagnosticReportCard(m: m)
-                UpdateCard()
-                if !m.message.isEmpty { Text(m.message).foregroundColor(.orange) }
-            } }.frame(width: 390)
-            VStack(spacing: 16) { overview; list; checker }
-        }
-        .padding(20).frame(minWidth: 860, minHeight: 640)
-        .background(LinearGradient(colors: [bg, Color.black], startPoint: .top, endPoint: .bottom))
-        .tint(air)
-    }
-
-    var presets: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Button("Авто") { m.preset(0) }
-                Button("Тихо") { m.quiet() }
-                Button("Прохолода") { m.cool() }
-                Button("Максимум") { m.preset(1, full: true) }
-            }
-            HStack {
-                Button("Зберегти мій профіль") { m.saveCustom() }
-                Button("Мій профіль") { m.loadCustom() }
-            }
-        }.controlSize(.large)
-    }
-
-    var overview: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if m.cpuMax > 5 {
-                Text("\(Int(m.cpuMax))°")
-                    .font(.system(size: 64, weight: .thin, design: .rounded))
-                    .foregroundColor(heat(m.cpuMax))
-            } else {
-                Text("CPU: немає даних")
-                    .font(.system(size: 28, weight: .medium, design: .rounded))
-                    .foregroundColor(.orange)
-            }
-
-            Text("Температура CPU · останні \(max(m.history.count / 30, 1)) хв")
-                .font(.callout).foregroundColor(.secondary)
-            Text("Джерело температур та RPM: AppleSMC · пряме читання ключів")
-                .font(.caption).foregroundColor(.secondary)
-            Graph(values: m.history.map { $0.temp }.filter { $0 > 0 }, top: 105, color: heat(m.cpuMax))
-                .frame(height: 64)
-
-            HStack {
-                Text("Оберти вентиляторів")
-                Spacer()
-                Text("RPM").foregroundColor(.secondary)
-            }.font(.callout)
-            Graph(values: m.history.map { $0.rpm }.filter { $0 > 0 }, top: m.fans.map { $0.max }.filter { $0 > 0 }.max() ?? 6000, color: air)
-                .frame(height: 64)
-            Text("На кожному графіку власна шкала. Зліва раніше, справа зараз.")
-                .font(.caption).foregroundColor(.secondary)
-        }.frame(maxWidth: .infinity, alignment: .leading).card()
-    }
-
-    var list: some View {
-        ScrollView {
-            ForEach(m.keys.filter { $0 != "CPU" }, id: \.self) { k in row(k) }
-        }.card()
-    }
-
-    func row(_ k: String) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label(k))
-                Text("AppleSMC key: \(k)").font(.caption2).foregroundColor(.secondary)
-            }
-            Spacer()
-            Text(m.temps[k].map { String(format: "%.1f °C", $0) } ?? "немає даних")
-                .monospacedDigit().foregroundColor(heat(m.temps[k] ?? 0))
-        }.padding(.vertical, 3)
-    }
-
-    var checker: some View {
-        VStack(spacing: 6) {
-            Button("Перевірити точність") { m.verify() }
-            if !m.check.isEmpty { Text(m.check).font(.callout).textSelection(.enabled) }
+    var id: String { rawValue }
+    var symbol: String {
+        switch self {
+        case .overview: return "square.grid.2x2"
+        case .cooling: return "fan"
+        case .sensors: return "thermometer.medium"
+        case .diagnostics: return "waveform.path.ecg"
+        case .settings: return "slider.horizontal.3"
         }
     }
-
-    func fanCard(_ f: Fan, _ s: Binding<FanSetting>) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 16) {
-                ZStack {
-                    Circle().stroke(Color.white.opacity(0.08), lineWidth: 7)
-                    Circle().trim(from: 0, to: CGFloat(Swift.min(f.actual / Swift.max(f.max, 1), 1)))
-                        .stroke(AngularGradient(colors: [air.opacity(0.3), air], center: .center),
-                                style: StrokeStyle(lineWidth: 7, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .animation(.easeInOut(duration: 0.8), value: f.actual)
-                    SpinningFan(spin: spin)
-                }.frame(width: 92, height: 92)
-                VStack(alignment: .leading) {
-                    Text("Вентилятор \(f.id + 1)").foregroundColor(.secondary)
-                    Text(f.actualValid ? "\(Int(f.actual)) об/хв" : "Немає даних F\(f.id)Ac")
-                        .font(.system(size: f.actualValid ? 30 : 16, weight: .medium, design: .rounded)).monospacedDigit()
-                }
-                Spacer()
-            }
-            Text(!f.actualValid ? "Немає підтверджених обертів із AppleSMC" :
-                 f.target > 0 ? "Ціль \(Int(f.target)), фактично \(Int(f.actual)) об/хв" : "Обертами керує macOS")
-                .font(.callout).foregroundColor(.secondary)
-            if f.limitsValid && f.actualValid {
-                Picker("", selection: s.mode) {
-                    Text("Авто").tag(0); Text("Фіксовані").tag(1); Text("За датчиком").tag(2)
-                }.pickerStyle(.segmented).labelsHidden()
-                if s.wrappedValue.mode == 1 {
-                    Slider(value: s.rpm, in: f.min...Swift.max(f.max, f.min + 1))
-                    Text("Ціль: \(Int(s.wrappedValue.rpm)) об/хв")
-                }
-                if s.wrappedValue.mode == 2 {
-                    Picker("Датчик", selection: s.sensor) {
-                        ForEach(m.availableKeys, id: \.self) { key in
-                            Text(key == "CPU" ? label(key) : label(key) + " · " + key).tag(key)
-                        }
-                    }
-                    CurveEditor(values: s.curve)
-                }
-            } else {
-                Text("Керування недоступне: потрібні достовірні F\(f.id)Ac, F\(f.id)Mn та F\(f.id)Mx.")
-                    .font(.caption).foregroundColor(.orange)
-            }
-        }.card()
+    var subtitle: String {
+        switch self {
+        case .overview: return "Стан системи в реальному часі"
+        case .cooling: return "Швидкість і профілі охолодження"
+        case .sensors: return "Температури, які читає AppleSMC"
+        case .diagnostics: return "Перевірка та звіт про роботу"
+        case .settings: return "Поведінка FanControl і macOS"
+        }
     }
 }
 
+struct ContentView: View {
+    @ObservedObject var m: Model
+    let spin: Spin
+    @State private var selection: FanControlPage? = .overview
+
+    var body: some View {
+        NavigationSplitView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12).fill(air.opacity(0.14))
+                        Image(systemName: "fan").font(.system(size: 22, weight: .medium)).foregroundStyle(air)
+                    }
+                    .frame(width: 42, height: 42)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("FanControl").font(.headline)
+                        Text("Intel Mac · v\(appVersion)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                List(FanControlPage.allCases, selection: $selection) { page in
+                    Label(page.rawValue, systemImage: page.symbol)
+                        .tag(page)
+                        .padding(.vertical, 5)
+                }
+                .listStyle(.sidebar)
+                Spacer(minLength: 4)
+                HStack(spacing: 8) {
+                    Circle().fill(m.cpuMax > 90 ? Color.orange : Color.green).frame(width: 8, height: 8)
+                    Text(m.cpuMax > 5 ? "Моніторинг активний" : "Очікування датчиків")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+            }
+            .padding(.top, 18)
+            .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 245)
+            .background(Color.black.opacity(0.12))
+        } detail: {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    pageHeader
+                    pageContent
+                    if !m.message.isEmpty {
+                        Label(m.message, systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: 1040, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .top)
+            }
+            .background(LinearGradient(colors: [bg, Color(red: 0.07, green: 0.08, blue: 0.10)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing))
+        }
+        .navigationSplitViewStyle(.balanced)
+        .frame(minWidth: 780, minHeight: 620)
+        .tint(air)
+        .preferredColorScheme(.dark)
+    }
+
+    private var currentPage: FanControlPage { selection ?? .overview }
+
+    private var pageHeader: some View {
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(currentPage.rawValue)
+                    .font(.system(size: 27, weight: .semibold, design: .rounded))
+                Text(currentPage.subtitle).font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                m.refresh()
+            } label: {
+                Label("Оновити", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+            .help("Оновити показники AppleSMC")
+        }
+        .padding(.bottom, 2)
+    }
+
+    @ViewBuilder
+    private var pageContent: some View {
+        switch currentPage {
+        case .overview:
+            overviewPage
+        case .cooling:
+            coolingPage
+        case .sensors:
+            sensorsPage
+        case .diagnostics:
+            diagnosticsPage
+        case .settings:
+            settingsPage
+        }
+    }
+
+    private var overviewPage: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                metricCard(title: "Температура CPU",
+                           value: m.cpuMax > 5 ? "\(Int(m.cpuMax))°" : "—",
+                           detail: "Максимум із доступних TC-датчиків",
+                           color: heat(m.cpuMax))
+                metricCard(title: "Вентилятори",
+                           value: "\(m.fans.filter { $0.actualValid }.count)/\(m.fans.count)",
+                           detail: "Доступні показники RPM",
+                           color: air)
+            }
+            overview
+            VStack(alignment: .leading, spacing: 12) {
+                sectionTitle("Охолодження", subtitle: "Поточні оберти та активний режим")
+                if m.fans.isEmpty {
+                    emptyState("Вентилятори не знайдені", detail: "AppleSMC не повернула коректне значення FNum.")
+                } else {
+                    ForEach(m.fans) { fan in
+                        fanSummary(fan)
+                    }
+                }
+            }
+            .card()
+        }
+    }
+
+    private var coolingPage: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                sectionTitle("Швидкі профілі", subtitle: "Застосовуються до всіх доступних вентиляторів")
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 125), spacing: 10)], spacing: 10) {
+                    presetButton("Авто", symbol: "leaf", description: "Керування macOS") { m.preset(0) }
+                    presetButton("Тихо", symbol: "moon", description: "Низький шум") { m.quiet() }
+                    presetButton("Прохолода", symbol: "snowflake", description: "Активніше охолодження") { m.cool() }
+                    presetButton("Максимум", symbol: "wind", description: "Максимальні оберти") { m.preset(1, full: true) }
+                }
+                Divider().overlay(Color.white.opacity(0.08))
+                HStack {
+                    Button { m.saveCustom() } label: { Label("Зберегти профіль", systemImage: "square.and.arrow.down") }
+                        .buttonStyle(.bordered)
+                    Button { m.loadCustom() } label: { Label("Завантажити мій", systemImage: "folder") }
+                        .buttonStyle(.bordered)
+                }
+            }
+            .card()
+
+            if m.fans.isEmpty {
+                emptyState("Керування недоступне", detail: "Не знайдено вентиляторів AppleSMC.")
+            } else if m.settings.count == m.fans.count {
+                ForEach(m.fans) { fan in
+                    fanCard(fan, $m.settings[fan.id])
+                }
+            }
+        }
+    }
+
+    private var sensorsPage: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            sectionTitle("Датчики AppleSMC", subtitle: "Значення оновлюються автоматично кожні дві секунди")
+            LazyVStack(spacing: 8) {
+                ForEach(m.keys.filter { $0 != "CPU" }, id: \.self) { key in
+                    row(key)
+                }
+            }
+            .padding(14)
+            .background(panel, in: RoundedRectangle(cornerRadius: 18))
+            if m.temps.isEmpty {
+                emptyState("Дані датчиків відсутні", detail: "Перевірте доступність AppleSMC та повторіть оновлення.")
+            }
+        }
+    }
+
+    private var diagnosticsPage: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 10) {
+                sectionTitle("Незалежна перевірка", subtitle: "Зіставлення даних macOS та FanControl")
+                Button {
+                    m.verify()
+                } label: {
+                    Label("Перевірити точність", systemImage: "checkmark.shield")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(m.fans.isEmpty)
+                if !m.check.isEmpty {
+                    Text(m.check)
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
+            .card()
+            DiagnosticReportCard(m: m)
+            UpdateCard()
+        }
+    }
+
+    private var settingsPage: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Options(m: m)
+            VStack(alignment: .leading, spacing: 8) {
+                sectionTitle("Про програму", subtitle: "FanControl для Intel Mac")
+                infoRow("Версія", value: appVersion)
+                infoRow("Архітектура", value: "Intel x86_64")
+                infoRow("Джерело телеметрії", value: "AppleSMC")
+            }
+            .card()
+        }
+    }
+
+    private var overview: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionTitle("Історія системи", subtitle: "Температура та швидкість вентиляторів")
+            VStack(alignment: .leading, spacing: 8) {
+                Text("CPU · °C").font(.caption).foregroundStyle(.secondary)
+                Graph(values: m.history.map { $0.temp }.filter { $0 > 0 },
+                      top: 105, color: heat(m.cpuMax))
+                    .frame(height: 72)
+                Divider().overlay(Color.white.opacity(0.07))
+                Text("Оберти · RPM").font(.caption).foregroundStyle(.secondary)
+                Graph(values: m.history.map { $0.rpm }.filter { $0 > 0 },
+                      top: m.fans.map { $0.max }.filter { $0 > 0 }.max() ?? 6000, color: air)
+                    .frame(height: 72)
+                Text("Графіки мають окремі шкали. Нові значення праворуч.")
+                    .font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
+        .card()
+    }
+
+    private func metricCard(title: String, value: String, detail: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.system(size: 34, weight: .semibold, design: .rounded))
+                .foregroundStyle(color).monospacedDigit()
+            Text(detail).font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
+        .padding(16)
+        .background(panel, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.07)))
+    }
+
+    private func sectionTitle(_ title: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.headline)
+            Text(subtitle).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func infoRow(_ title: String, value: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.secondary)
+            Spacer(minLength: 12)
+            Text(value).fontWeight(.medium)
+        }
+        .padding(.vertical, 5)
+    }
+
+    private func emptyState(_ title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(title, systemImage: "info.circle")
+                .font(.headline).foregroundStyle(.orange)
+            Text(detail).font(.callout).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .background(panel, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func presetButton(_ title: String, symbol: String, description: String,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 7) {
+                Label(title, systemImage: symbol).font(.subheadline.weight(.semibold))
+                Text(description).font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 66, alignment: .leading)
+            .padding(12)
+            .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.07)))
+            .contentShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func fanSummary(_ fan: Fan) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: "fan").font(.title2).foregroundStyle(air)
+                .frame(width: 40, height: 40)
+                .background(air.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Вентилятор \(fan.id + 1)").font(.subheadline.weight(.semibold))
+                Text(fan.actualValid ? "\(Int(fan.actual)) RPM" : "Немає показників RPM")
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+            Spacer()
+            Text(fan.target > 0 ? "Ручний режим" : "Авто")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(fan.target > 0 ? air : .secondary)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background((fan.target > 0 ? air : Color.white).opacity(0.10), in: Capsule())
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var fanGraph: some View { EmptyView() }
+
+    private func row(_ key: String) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label(key)).font(.subheadline.weight(.medium))
+                Text("AppleSMC · \(key)").font(.caption2).foregroundStyle(.tertiary)
+            }
+            Spacer(minLength: 12)
+            Text(m.temps[key].map { String(format: "%.1f °C", $0) } ?? "—")
+                .font(.system(.body, design: .rounded).weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(heat(m.temps[key] ?? 0))
+        }
+        .padding(.horizontal, 8).padding(.vertical, 9)
+        .overlay(alignment: .bottom) { Divider().overlay(Color.white.opacity(0.06)) }
+    }
+
+    private func fanCard(_ fan: Fan, _ setting: Binding<FanSetting>) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 16) {
+                ZStack {
+                    Circle().stroke(Color.white.opacity(0.07), lineWidth: 8)
+                    Circle()
+                        .trim(from: 0, to: CGFloat(fan.actualValid ? Swift.min(fan.actual / Swift.max(fan.max, 1), 1) : 0))
+                        .stroke(AngularGradient(colors: [air.opacity(0.3), air], center: .center),
+                                style: StrokeStyle(lineWidth: 8, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .animation(.easeInOut(duration: 0.7), value: fan.actual)
+                    SpinningFan(spin: spin)
+                }
+                .frame(width: 82, height: 82)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("ВЕНТИЛЯТОР \(fan.id + 1)")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(fan.actualValid ? "\(Int(fan.actual))" : "—")
+                        .font(.system(size: 34, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                    Text("об/хв").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(setting.wrappedValue.mode == 0 ? "АВТО" : setting.wrappedValue.mode == 1 ? "РУЧНИЙ" : "КРИВА")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(setting.wrappedValue.mode == 0 ? .secondary : air)
+                    Text("Мін. \(Int(fan.min))").font(.caption2).foregroundStyle(.tertiary)
+                    Text("Макс. \(Int(fan.max))").font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+            Divider().overlay(Color.white.opacity(0.08))
+            if fan.limitsValid && fan.actualValid {
+                Picker("Режим", selection: setting.mode) {
+                    Text("Авто").tag(0)
+                    Text("Фіксовані").tag(1)
+                    Text("За датчиком").tag(2)
+                }
+                .pickerStyle(.segmented)
+                if setting.wrappedValue.mode == 1 {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Цільова швидкість").font(.subheadline)
+                            Spacer()
+                            Text("\(Int(setting.wrappedValue.rpm)) RPM")
+                                .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                                .foregroundStyle(air).monospacedDigit()
+                        }
+                        Slider(value: setting.rpm, in: fan.min...Swift.max(fan.max, fan.min + 1))
+                        HStack {
+                            Text("\(Int(fan.min)) RPM")
+                            Spacer()
+                            Text("\(Int(fan.max)) RPM")
+                        }.font(.caption2).foregroundStyle(.tertiary)
+                    }
+                }
+                if setting.wrappedValue.mode == 2 {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Picker("Датчик", selection: setting.sensor) {
+                            ForEach(m.availableKeys, id: \.self) { key in
+                                Text(key == "CPU" ? label(key) : "\(label(key)) · \(key)").tag(key)
+                            }
+                        }
+                        CurveEditor(values: setting.curve)
+                    }
+                }
+            } else {
+                Label("Керування заблоковане: немає достовірних RPM або меж вентилятора.",
+                      systemImage: "lock.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+        }
+        .padding(18)
+        .background(panel, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.07)))
+    }
+}
 // MARK: - Запуск
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
