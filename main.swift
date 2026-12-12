@@ -133,6 +133,23 @@ let isTestBuild = false
 #endif
 let commandPath = supportDir + "/command.json"
 let appLaunchDate = Date()
+#if FANCONTROL_TESTING
+func productionHelperIsLoaded() -> Bool {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    process.arguments = ["print", "system/local.fancontrol.helper"]
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    do {
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    } catch {
+        // Fail closed if helper state cannot be checked.
+        return true
+    }
+}
+#endif
 struct Sample { let temp: Double; let rpm: Double }
 
 final class Model: ObservableObject {
@@ -490,24 +507,6 @@ final class Model: ObservableObject {
         for i in fans.indices { fans[i].target = out[i] }
         send(out)
     }
-    #if FANCONTROL_TESTING
-    private func productionHelperIsLoaded() -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = ["print", "system/local.fancontrol.helper"]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch {
-            // Fail closed: if helper state cannot be checked, do not issue test commands.
-            return true
-        }
-    }
-    #endif
-
     private func send(_ rpm: [Double]) {
         #if FANCONTROL_TESTING
         // The test GUI has its own command file and helper. Never compete with production v1.3.
@@ -1233,6 +1232,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // Системний сервіс (root): виконує команди апки, без них повертає авторежим
 func runDaemon() -> Never {
+    #if FANCONTROL_TESTING
+    guard !productionHelperIsLoaded() else {
+        fputs("FanControl Test: production helper is loaded; refusing to control fans.\\n", stderr)
+        exit(78)
+    }
+    #endif
     guard let smc = SMC() else { exit(1) }
     let fanCountValue = smc.read("FNum") ?? 0
     let count = fanCountValue.isFinite && fanCountValue >= 0 && fanCountValue <= 8 ? Int(fanCountValue) : 0
