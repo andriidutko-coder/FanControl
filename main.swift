@@ -187,15 +187,48 @@ final class Model: ObservableObject {
         settings = fans.map { _ in FanSetting(mode: 2, rpm: 3000, sensor: "CPU", curve: points) }
     }
 
-    // Незалежна перевірка системною утилітою Apple
+    // Independent cross-check: Apple's powermetrics versus live AppleSMC reads.
     func verify() {
         var error: NSDictionary?
-        let script = "do shell script \"/usr/bin/powermetrics --samplers smc -n 1 -i 200\" with administrator privileges"
-        let text = NSAppleScript(source: script)?.executeAndReturnError(&error).stringValue ?? ""
-        let lines = text.split(whereSeparator: \.isNewline).filter { $0.contains("Fan") || $0.contains("die temperature") }
-        let mine = fans.map { "\(Int($0.actual))" }.joined(separator: " / ")
-        check = lines.isEmpty ? "powermetrics не повернув даних" :
-            "macOS: " + lines.joined(separator: "; ") + "\nАпка: CPU \(Int(cpuMax)) °C, вентилятори \(mine) об/хв"
+        let script = "do shell script \"/usr/bin/powermetrics --samplers smc -n 1 -i 1000\" with administrator privileges"
+        let output = NSAppleScript(source: script)?.executeAndReturnError(&error).stringValue ?? ""
+        if let error {
+            check = "Не вдалося запустити powermetrics: \\(error[NSAppleScript.errorMessage] ?? error)"
+            return
+        }
+        guard let system = FanControlCore.parsePowermetrics(output) else {
+            check = "macOS не повернула розпізнаваних SMC-даних. Вивід: \\(output.prefix(1200))"
+            return
+        }
+
+        let appFans = fans.map { $0.actual }
+        let appCPU = cpuMax
+        var lines = ["macOS powermetrics:"]
+        if let value = system.cpuDieTemperature { lines.append("CPU die: \\(String(format: "%.2f", value)) °C") }
+        if let value = system.gpuDieTemperature { lines.append("GPU die: \\(String(format: "%.2f", value)) °C") }
+        if !system.fanRPM.isEmpty { lines.append("Fan RPM: " + system.fanRPM.map { String(format: "%.0f", $0) }.joined(separator: " / ")) }
+
+        lines.append("FanControl, пряме читання AppleSMC:")
+        let cpuKeys = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
+        let cpuValues = cpuKeys.compactMap { key in temps[key].map { "\\(key)=\\(String(format: "%.2f", $0))°C" } }
+        lines.append("CPU max(TC*): \\(appCPU > 0 ? String(format: "%.2f °C", appCPU) : "немає даних")")
+        lines.append(cpuValues.isEmpty ? "CPU SMC keys: немає даних" : cpuValues.joined(separator: ", "))
+        let gpuKeys = ["TG0P", "TG0D", "TGDD"]
+        let gpuValues = gpuKeys.compactMap { key in temps[key].map { "\\(key)=\\(String(format: "%.2f", $0))°C" } }
+        lines.append(gpuValues.isEmpty ? "GPU SMC keys: немає даних" : "GPU SMC: " + gpuValues.joined(separator: ", "))
+        lines.append("Fans F#Ac: " + (fans.isEmpty ? "немає даних" : fans.map { String(format: "%.0f", $0.actual) }.joined(separator: " / ")) + " RPM")
+
+        if let systemCPU = system.cpuDieTemperature, appCPU > 0 {
+            lines.append("Різниця CPU (app max TC* мінус system die): \\(String(format: "%+.2f °C", appCPU - systemCPU))")
+            lines.append("Примітка: TC* та CPU die можуть бути різними фізичними точками вимірювання.")
+        }
+        if system.fanRPM.count == appFans.count, !system.fanRPM.isEmpty {
+            let deltas = zip(appFans, system.fanRPM).map { String(format: "%+.0f", $0 - $1) }
+            lines.append("Різниця RPM за порядком: " + deltas.joined(separator: " / ") + " (відповідність вентиляторів ще треба підтвердити)")
+        } else {
+            lines.append("Кількість значень RPM різна: powermetrics=\\(system.fanRPM.count), FanControl=\\(appFans.count). Автоматично зіставляти їх не можна.")
+        }
+        check = lines.joined(separator: "\\n")
     }
 
     var cpuMax: Double { temps.filter { $0.key.hasPrefix("TC") && $0.value < 120 }.values.max() ?? 0 }
@@ -349,7 +382,7 @@ func setLogin(_ on: Bool) {
     plist.write(to: agentURL, atomically: true)
 }
 
-let sourceVersion = "1.3"
+let sourceVersion = "1.4"
 let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? sourceVersion
 
 private struct GitHubRelease: Decodable {
@@ -688,7 +721,10 @@ struct ContentView: View {
 
     func row(_ k: String) -> some View {
         HStack {
-            Text(label(k))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label(k))
+                Text("AppleSMC key: \\(k)").font(.caption2).foregroundColor(.secondary)
+            }
             Spacer()
             Text(m.temps[k].map { String(format: "%.1f °C", $0) } ?? "немає даних")
                 .monospacedDigit().foregroundColor(heat(m.temps[k] ?? 0))
