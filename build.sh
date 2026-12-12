@@ -18,7 +18,7 @@ if ! xcrun --find swiftc >/dev/null 2>&1; then
   echo "Немає інструментів Apple. Виконайте: xcode-select --install"; exit 1
 fi
 echo "Компіляція, зачекайте..."
-if ! xcrun swiftc -O FanControlCore.swift main.swift -o FanControl.bin > build-log.txt 2>&1; then
+if ! xcrun swiftc -O FanControlCore.swift Diagnostics.swift main.swift -o FanControl.bin > build-log.txt 2>&1; then
   echo "ПОМИЛКА КОМПІЛЯЦІЇ. Апку не створено. Надішліть цей текст:"
   grep -A3 "error:" build-log.txt | head -40
   exit 1
