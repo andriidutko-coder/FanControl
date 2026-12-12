@@ -67,6 +67,45 @@ enum FanControlCore {
     }
 }
 
+struct PowermetricsSnapshot: Equatable {
+    let cpuDieTemperature: Double?
+    let gpuDieTemperature: Double?
+    let fanRPM: [Double]
+}
+
+extension FanControlCore {
+    static func parsePowermetrics(_ text: String) -> PowermetricsSnapshot? {
+        var cpu: Double?
+        var gpu: Double?
+        var fans: [Double] = []
+
+        func number(after prefix: String, in line: String) -> Double? {
+            guard let range = line.range(of: prefix) else { return nil }
+            let tail = line[range.upperBound...]
+            guard let token = tail.split(whereSeparator: {
+                !$0.isNumber && $0 != "." && $0 != "-"
+            }).first else { return nil }
+            guard let value = Double(token), value.isFinite else { return nil }
+            return value
+        }
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("CPU die temperature:") {
+                cpu = number(after: "CPU die temperature:", in: line)
+            } else if line.hasPrefix("GPU die temperature:") {
+                gpu = number(after: "GPU die temperature:", in: line)
+            } else if line.hasPrefix("Fan:") {
+                if let rpm = number(after: "Fan:", in: line), rpm >= 0, rpm <= 20000 {
+                    fans.append(rpm)
+                }
+            }
+        }
+        guard cpu != nil || gpu != nil || !fans.isEmpty else { return nil }
+        return PowermetricsSnapshot(cpuDieTemperature: cpu, gpuDieTemperature: gpu, fanRPM: fans)
+    }
+}
+
 struct Command: Codable {
     let time: Double
     let rpm: [Double]
