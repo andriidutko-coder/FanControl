@@ -49,3 +49,6 @@ jobs:
 
       - name: Compile and package Intel build
         run: bash build.sh --package
+
+      - name: Compile and package isolated test build
+        run: bash build.sh --test-package
