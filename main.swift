@@ -1273,6 +1273,13 @@ func runDaemon() -> Never {
     // A restarted helper cannot trust its previous in-memory forced-mode state.
     set([])
     let timer = Timer(timeInterval: 1, repeats: true) { _ in
+        #if FANCONTROL_TESTING
+        if productionHelperIsLoaded() {
+            set([])
+            fputs("FanControl Test: production helper appeared; returning fans to Auto and stopping.\\n", stderr)
+            exit(78)
+        }
+        #endif
         let cpuReadings = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
             .compactMap { smc.read($0) }
             .filter { $0.isFinite && $0 > 5 && $0 < 120 }
