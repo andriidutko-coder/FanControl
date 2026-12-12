@@ -652,14 +652,31 @@ struct ContentView: View {
     }
 
     var overview: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("\(Int(m.cpuMax))°")
-                .font(.system(size: 64, weight: .thin, design: .rounded)).foregroundColor(heat(m.cpuMax))
-            Text("Температура CPU і оберти за останні \(max(m.history.count / 30, 1)) хв (зліва раніше, справа зараз)").foregroundColor(.secondary)
-            ZStack {
-                Graph(values: m.history.map { $0.temp }, top: 105, color: heat(m.cpuMax))
-                Graph(values: m.history.map { $0.rpm }, top: m.fans.map { $0.max }.max() ?? 6000, color: air)
-            }.frame(height: 90)
+        VStack(alignment: .leading, spacing: 10) {
+            if m.cpuMax > 5 {
+                Text("\(Int(m.cpuMax))°")
+                    .font(.system(size: 64, weight: .thin, design: .rounded))
+                    .foregroundColor(heat(m.cpuMax))
+            } else {
+                Text("CPU: немає даних")
+                    .font(.system(size: 28, weight: .medium, design: .rounded))
+                    .foregroundColor(.orange)
+            }
+
+            Text("Температура CPU · останні \(max(m.history.count / 30, 1)) хв")
+                .font(.callout).foregroundColor(.secondary)
+            Graph(values: m.history.map { $0.temp }.filter { $0 > 0 }, top: 105, color: heat(m.cpuMax))
+                .frame(height: 64)
+
+            HStack {
+                Text("Оберти вентиляторів")
+                Spacer()
+                Text("RPM").foregroundColor(.secondary)
+            }.font(.callout)
+            Graph(values: m.history.map { $0.rpm }, top: m.fans.map { $0.max }.max() ?? 6000, color: air)
+                .frame(height: 64)
+            Text("На кожному графіку власна шкала. Зліва раніше, справа зараз.")
+                .font(.caption).foregroundColor(.secondary)
         }.frame(maxWidth: .infinity, alignment: .leading).card()
     }
 
