@@ -1259,13 +1259,13 @@ struct ContentView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            ForEach(Array(healthChecks.enumerated()), id: \.offset) { _, check in
+            ForEach(Array(healthChecks.enumerated()), id: \.offset) { item in
                 HStack(spacing: 7) {
-                    Image(systemName: check.2 ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                        .foregroundStyle(check.2 ? mint : amber)
-                    Text(check.0).font(.caption)
+                    Image(systemName: item.element.2 ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .foregroundStyle(item.element.2 ? mint : amber)
+                    Text(item.element.0).font(.caption)
                     Spacer(minLength: 4)
-                    Text(check.1).font(.caption2).foregroundStyle(.secondary)
+                    Text(item.element.1).font(.caption2).foregroundStyle(.secondary)
                 }
             }
         }
