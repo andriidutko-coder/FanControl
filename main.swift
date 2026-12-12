@@ -1113,8 +1113,13 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 10) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 12).fill(air.opacity(0.14))
-                        Image(systemName: "fan").font(.system(size: 22, weight: .medium)).foregroundStyle(air)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(LinearGradient(colors: [air.opacity(0.28), violet.opacity(0.30), mint.opacity(0.16)],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(air.opacity(0.34), lineWidth: 1))
+                        Image(systemName: "fan").font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(LinearGradient(colors: [air, mint], startPoint: .topLeading, endPoint: .bottomTrailing))
                     }
                     .frame(width: 42, height: 42)
                     VStack(alignment: .leading, spacing: 2) {
@@ -1160,9 +1165,10 @@ struct ContentView: View {
                 .padding(.top, 8)
                 Spacer(minLength: 4)
                 HStack(spacing: 8) {
-                    Circle().fill(m.cpuMax > 90 ? Color.orange : Color.green).frame(width: 8, height: 8)
-                    Text(m.cpuMax > 5 ? "Моніторинг активний" : "Очікування датчиків")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Circle().fill(m.cpuMax <= 5 ? Color.white.opacity(0.30) : m.cpuMax >= 90 ? rose : mint)
+                        .frame(width: 8, height: 8)
+                    Text(m.cpuMax > 5 ? "Датчики активні" : "Очікування датчиків")
+                        .font(.caption).foregroundStyle(Color.white.opacity(0.58))
                 }
                 .padding(.horizontal, 10)
             }
@@ -1424,9 +1430,10 @@ struct ContentView: View {
     }
 
     private func sectionTitle(_ title: String, subtitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.headline)
-            Text(subtitle).font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.92))
+            Text(subtitle).font(.caption).foregroundStyle(Color.white.opacity(0.52))
         }
     }
 
@@ -1473,7 +1480,10 @@ struct ContentView: View {
     }
 
     private func fanSummary(_ fan: Fan) -> some View {
-        HStack(spacing: 14) {
+        let mode = m.settings.indices.contains(fan.id) ? m.settings[fan.id].mode : 0
+        let modeTitle = mode == 0 ? "Авто" : mode == 1 ? "Ручний режим" : "За датчиком"
+        let modeColor = mode == 0 ? mint : mode == 1 ? air : violet
+        return HStack(spacing: 14) {
             Image(systemName: "fan").font(.title2).foregroundStyle(air)
                 .frame(width: 40, height: 40)
                 .background(air.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
@@ -1483,11 +1493,12 @@ struct ContentView: View {
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
             Spacer()
-            Text(fan.target > 0 ? "Ручний режим" : "Авто")
+            Text(modeTitle)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(fan.target > 0 ? air : Color.white.opacity(0.55))
+                .foregroundStyle(modeColor)
                 .padding(.horizontal, 10).padding(.vertical, 6)
-                .background((fan.target > 0 ? air : Color.white).opacity(0.10), in: Capsule())
+                .background(modeColor.opacity(0.12), in: Capsule())
+                .overlay(Capsule().stroke(modeColor.opacity(0.22), lineWidth: 1))
         }
         .padding(.vertical, 4)
     }
@@ -1764,9 +1775,13 @@ func makeIcons(_ dir: String) {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
             let tile = NSBezierPath(roundedRect: NSRect(x: side * 0.08, y: side * 0.08, width: side * 0.84, height: side * 0.84), xRadius: side * 0.19, yRadius: side * 0.19)
-            NSGradient(starting: NSColor(red: 0.07, green: 0.09, blue: 0.13, alpha: 1), ending: NSColor(red: 0.2, green: 0.27, blue: 0.36, alpha: 1))!.draw(in: tile, angle: 90)
+            NSGradient(colors: [
+                NSColor(red: 0.035, green: 0.07, blue: 0.14, alpha: 1),
+                NSColor(red: 0.20, green: 0.13, blue: 0.34, alpha: 1),
+                NSColor(red: 0.07, green: 0.24, blue: 0.30, alpha: 1)
+            ])!.draw(in: tile, angle: 45)
             let c = NSPoint(x: side / 2, y: side / 2)
-            NSColor(red: 0.45, green: 0.76, blue: 0.95, alpha: 1).setFill()
+            NSColor(red: 0.28, green: 0.78, blue: 1.0, alpha: 1).setFill()
             for i in 0..<5 {
                 let a = CGFloat(i) * 72
                 let p = NSBezierPath()
