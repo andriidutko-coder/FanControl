@@ -117,6 +117,7 @@ let supportDir = "/Library/Application Support/FanControl-Test"
 let helperPath = "/Library/PrivilegedHelperTools/local.fancontrol.test.helper"
 let daemonPlistPath = "/Library/LaunchDaemons/local.fancontrol.test.helper.plist"
 let helperLabel = "local.fancontrol.test.helper"
+let agentLabel = "local.fancontrol.test"
 let appBundleIdentifier = "local.fancontrol.test"
 let appDisplayName = "FanControl Test"
 let isTestBuild = true
@@ -125,6 +126,7 @@ let supportDir = "/Library/Application Support/FanControl"
 let helperPath = "/Library/PrivilegedHelperTools/local.fancontrol.helper"
 let daemonPlistPath = "/Library/LaunchDaemons/local.fancontrol.helper.plist"
 let helperLabel = "local.fancontrol.helper"
+let agentLabel = "local.fancontrol"
 let appBundleIdentifier = "local.fancontrol"
 let appDisplayName = "FanControl"
 let isTestBuild = false
@@ -591,11 +593,11 @@ struct Options: View {
     }
 }
 let agentURL = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/LaunchAgents/\(helperLabel).plist")
+    .appendingPathComponent("Library/LaunchAgents/\(agentLabel).plist")
 func setLogin(_ on: Bool) {
     guard on else { try? FileManager.default.removeItem(at: agentURL); return }
     try? FileManager.default.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let plist: NSDictionary = ["Label": helperLabel, "RunAtLoad": true, "AbandonProcessGroup": true, "ProgramArguments": [Bundle.main.executablePath!]]
+    let plist: NSDictionary = ["Label": agentLabel, "RunAtLoad": true, "AbandonProcessGroup": true, "ProgramArguments": [Bundle.main.executablePath!]]
     plist.write(to: agentURL, atomically: true)
 }
 
@@ -928,6 +930,10 @@ struct UpdateCard: View {
     @StateObject private var updater = Updater()
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if isTestBuild {
+                Text("Оновлення вимкнені для ізольованої тестової збірки.")
+                    .font(.callout).foregroundColor(.secondary)
+            } else {
             HStack {
                 Text("Оновлення").font(.headline)
                 Spacer()
@@ -943,6 +949,7 @@ struct UpdateCard: View {
             if updater.busy { ProgressView().controlSize(.small) }
             Text(updater.status.isEmpty ? "Оновлення надходять із GitHub Releases." : updater.status)
                 .font(.callout).textSelection(.enabled)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
@@ -1279,6 +1286,8 @@ func makeIcons(_ dir: String) {
 }
 
 let args = CommandLine.arguments
+// Force this global initialization before the UI starts so diagnostic uptime is measured from app launch.
+let _ = appLaunchDate
 if args.contains("--daemon") { runDaemon() }
 if args.count > 2, args[1] == "--icon" { makeIcons(args[2]); exit(0) }
 if let id = Bundle.main.bundleIdentifier, NSRunningApplication.runningApplications(withBundleIdentifier: id).count > 1 { exit(0) }
