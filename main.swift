@@ -1399,14 +1399,12 @@ struct ContentView: View {
             Spacer()
             Text(fan.target > 0 ? "Ручний режим" : "Авто")
                 .font(.caption.weight(.medium))
-                .foregroundStyle(fan.target > 0 ? air : .secondary)
+                .foregroundStyle(fan.target > 0 ? air : Color.white.opacity(0.55))
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background((fan.target > 0 ? air : Color.white).opacity(0.10), in: Capsule())
         }
         .padding(.vertical, 4)
     }
-
-    private var fanGraph: some View { EmptyView() }
 
     private func row(_ key: String) -> some View {
         HStack(spacing: 12) {
@@ -1515,12 +1513,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let smc = SMC() else { print("SMC недоступний"); exit(1) }
         model = Model(smc)
 
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
         window.title = appDisplayName
         window.contentView = NSHostingView(rootView: ContentView(m: model, spin: spin))
         window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 780, height: 620)
         window.appearance = NSAppearance(named: .darkAqua)
         window.center()
 
