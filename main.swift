@@ -97,7 +97,7 @@ struct Fan: Identifiable {
 }
 
 let sensors: [(String, String)] = [
-    ("CPU", "CPU, найгарячіша точка"), ("TC0P", "CPU, поруч"), ("TC0D", "CPU, кристал"), ("TC0E", "CPU, кристал 2"),
+    ("CPU", "CPU, максимум із TC*"), ("TC0P", "CPU, поруч"), ("TC0D", "CPU, кристал"), ("TC0E", "CPU, кристал 2"),
     ("TC0F", "CPU, кристал 3"), ("TCXC", "CPU, PECI"), ("TG0P", "GPU, поруч"), ("TG0D", "GPU, кристал"), ("TGDD", "GPU Radeon"),
     ("TB0T", "Батарея"), ("Ts0P", "Упор для долонь, лівий"), ("Ts1P", "Упор для долонь, правий"),
     ("TaLC", "Повітря зліва"), ("TaRC", "Повітря справа"), ("Tm0P", "Материнська плата"), ("TW0P", "Wi‑Fi")]
@@ -217,42 +217,49 @@ final class Model: ObservableObject {
         let script = "do shell script \"/usr/bin/powermetrics --samplers smc -n 1 -i 1000\" with administrator privileges"
         let output = NSAppleScript(source: script)?.executeAndReturnError(&error).stringValue ?? ""
         if let error {
-            check = "Не вдалося запустити powermetrics: \\(error[NSAppleScript.errorMessage] ?? error)"
+            check = "Не вдалося запустити powermetrics: \(error[NSAppleScript.errorMessage] ?? error)"
             return
         }
         guard let system = FanControlCore.parsePowermetrics(output) else {
-            check = "macOS не повернула розпізнаваних SMC-даних. Вивід: \\(output.prefix(1200))"
+            check = "macOS не повернула розпізнаваних SMC-даних. Вивід: \(output.prefix(1200))"
             return
         }
 
-        let appFans = fans.map { $0.actual }
         let appCPU = cpuMax
         var lines = ["macOS powermetrics:"]
-        if let value = system.cpuDieTemperature { lines.append("CPU die: \\(String(format: "%.2f", value)) °C") }
-        if let value = system.gpuDieTemperature { lines.append("GPU die: \\(String(format: "%.2f", value)) °C") }
-        if !system.fanRPM.isEmpty { lines.append("Fan RPM: " + system.fanRPM.map { String(format: "%.0f", $0) }.joined(separator: " / ")) }
+        if let value = system.cpuDieTemperature { lines.append("CPU die: \(String(format: "%.2f", value)) °C") }
+        if let value = system.gpuDieTemperature { lines.append("GPU die: \(String(format: "%.2f", value)) °C") }
+        if !system.fanRPM.isEmpty {
+            lines.append("Fan RPM: " + system.fanRPM.map { String(format: "%.0f", $0) }.joined(separator: " / "))
+        }
 
         lines.append("FanControl, пряме читання AppleSMC:")
         let cpuKeys = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
-        let cpuValues = cpuKeys.compactMap { key in temps[key].map { "\\(key)=\\(String(format: "%.2f", $0))°C" } }
-        lines.append("CPU max(TC*): \\(appCPU > 0 ? String(format: "%.2f °C", appCPU) : "немає даних")")
+        let cpuValues = cpuKeys.compactMap { key in
+            temps[key].map { "\(key)=\(String(format: "%.2f", $0))°C" }
+        }
+        lines.append("CPU max(TC*): \(appCPU > 0 ? String(format: "%.2f °C", appCPU) : "немає даних")")
         lines.append(cpuValues.isEmpty ? "CPU SMC keys: немає даних" : cpuValues.joined(separator: ", "))
         let gpuKeys = ["TG0P", "TG0D", "TGDD"]
-        let gpuValues = gpuKeys.compactMap { key in temps[key].map { "\\(key)=\\(String(format: "%.2f", $0))°C" } }
+        let gpuValues = gpuKeys.compactMap { key in
+            temps[key].map { "\(key)=\(String(format: "%.2f", $0))°C" }
+        }
         lines.append(gpuValues.isEmpty ? "GPU SMC keys: немає даних" : "GPU SMC: " + gpuValues.joined(separator: ", "))
-        lines.append("Fans F#Ac: " + (fans.isEmpty ? "немає даних" : fans.map { String(format: "%.0f", $0.actual) }.joined(separator: " / ")) + " RPM")
+        lines.append("Fans F#Ac: " + (fans.isEmpty ? "немає даних" : fans.map {
+            $0.actualValid ? String(format: "F%d=%.0f", $0.id, $0.actual) : "F\($0.id)=немає даних"
+        }.joined(separator: " / ")) + " RPM")
 
         if let systemCPU = system.cpuDieTemperature, appCPU > 0 {
-            lines.append("Різниця CPU (app max TC* мінус system die): \\(String(format: "%+.2f °C", appCPU - systemCPU))")
+            lines.append("Різниця CPU (app max TC* мінус system die): \(String(format: "%+.2f °C", appCPU - systemCPU))")
             lines.append("Примітка: TC* та CPU die можуть бути різними фізичними точками вимірювання.")
         }
-        if system.fanRPM.count == appFans.count, !system.fanRPM.isEmpty {
-            let deltas = zip(appFans, system.fanRPM).map { String(format: "%+.0f", $0 - $1) }
+        if system.fanRPM.count == fans.count, !system.fanRPM.isEmpty, fans.allSatisfy({ $0.actualValid }) {
+            let deltas = zip(fans.map { $0.actual }, system.fanRPM).map { String(format: "%+.0f", $0 - $1) }
             lines.append("Різниця RPM за порядком: " + deltas.joined(separator: " / ") + " (відповідність вентиляторів ще треба підтвердити)")
         } else {
-            lines.append("Кількість значень RPM різна: powermetrics=\\(system.fanRPM.count), FanControl=\\(appFans.count). Автоматично зіставляти їх не можна.")
+            lines.append("Кількість/доступність RPM не дозволяє надійно зіставити значення: powermetrics=\(system.fanRPM.count), FanControl=\(fans.filter { $0.actualValid }.count) доступних із \(fans.count).")
         }
-        check = lines.joined(separator: "\\n")
+        check = lines.joined(separator: "\n")
     }
 
     var cpuMax: Double { temps.filter { $0.key.hasPrefix("TC") && $0.value < 120 }.values.max() ?? 0 }
@@ -271,7 +278,7 @@ final class Model: ObservableObject {
         var out: [Double] = []
         for fan in fans {
             let setting = settings[fan.id]
-            guard fan.limitsValid else {
+            guard fan.limitsValid, fan.actualValid else {
                 out.append(0)
                 continue
             }
@@ -755,11 +762,8 @@ struct ContentView: View {
     func row(_ k: String) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                VStack(alignment: .leading, spacing: 2) {
                 Text(label(k))
                 Text("AppleSMC key: \(k)").font(.caption2).foregroundColor(.secondary)
-            }
-                Text("AppleSMC key: \\(k)").font(.caption2).foregroundColor(.secondary)
             }
             Spacer()
             Text(m.temps[k].map { String(format: "%.1f °C", $0) } ?? "немає даних")
@@ -796,7 +800,7 @@ struct ContentView: View {
             Text(!f.actualValid ? "Немає підтверджених обертів із AppleSMC" :
                  f.target > 0 ? "Ціль \(Int(f.target)), фактично \(Int(f.actual)) об/хв" : "Обертами керує macOS")
                 .font(.callout).foregroundColor(.secondary)
-            if f.limitsValid {
+            if f.limitsValid && f.actualValid {
                 Picker("", selection: s.mode) {
                     Text("Авто").tag(0); Text("Фіксовані").tag(1); Text("За датчиком").tag(2)
                 }.pickerStyle(.segmented).labelsHidden()
@@ -806,12 +810,14 @@ struct ContentView: View {
                 }
                 if s.wrappedValue.mode == 2 {
                     Picker("Датчик", selection: s.sensor) {
-                        ForEach(m.keys, id: \.self) { Text(label($0) + " · " + $0).tag($0) }
+                        ForEach(m.keys, id: \.self) { key in
+                            Text(key == "CPU" ? label(key) : label(key) + " · " + key).tag(key)
+                        }
                     }
                     CurveEditor(values: s.curve)
                 }
             } else {
-                Text("Керування недоступне: AppleSMC не надала достовірні F\(f.id)Mn / F\(f.id)Mx.")
+                Text("Керування недоступне: потрібні достовірні F\(f.id)Ac, F\(f.id)Mn та F\(f.id)Mx.")
                     .font(.caption).foregroundColor(.orange)
             }
         }.card()
@@ -919,14 +925,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // Системний сервіс (root): виконує команди апки, без них повертає авторежим
 func runDaemon() -> Never {
     guard let smc = SMC() else { exit(1) }
-    let count = Int(smc.read("FNum") ?? 0)
+    let fanCountValue = smc.read("FNum") ?? 0
+    let count = fanCountValue.isFinite && fanCountValue >= 0 && fanCountValue <= 8 ? Int(fanCountValue) : 0
     func set(_ rpm: [Double]) {
         for i in 0..<count {
             let value = i < rpm.count ? rpm[i] : 0
             if value.isFinite, value > 0,
                let minimum = smc.read("F\(i)Mn"),
                let maximum = smc.read("F\(i)Mx"),
-               minimum.isFinite, maximum.isFinite, maximum >= minimum {
+               let currentRPM = smc.read("F\(i)Ac"),
+               minimum.isFinite, maximum.isFinite, maximum >= minimum,
+               currentRPM.isFinite, currentRPM >= 0, currentRPM <= 20000 {
                 if smc.read("F\(i)Md") != nil {
                     smc.write("F\(i)Md", 1)
                 } else if let state = smc.read("FS! ") {
