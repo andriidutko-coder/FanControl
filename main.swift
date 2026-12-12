@@ -5,6 +5,7 @@ import Cocoa
 import SwiftUI
 import IOKit
 import IOKit.ps
+import CryptoKit
 import UserNotifications
 
 // MARK: - SMC
@@ -346,87 +347,259 @@ func setLogin(_ on: Bool) {
     plist.write(to: agentURL, atomically: true)
 }
 
-let appVersion = "1.1"
+let sourceVersion = "1.2"
+let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? sourceVersion
+
+private struct GitHubRelease: Decodable {
+    let tag_name: String
+    let assets: [GitHubReleaseAsset]
+}
+private struct GitHubReleaseAsset: Decodable {
+    let name: String
+    let browser_download_url: String
+    let digest: String?
+    let size: Int?
+}
 
 final class Updater: ObservableObject {
+    private let repository = "andriidutko-coder/FanControl"
+    private let assetName = "FanControl-macOS-Intel.zip"
     @Published var status = ""
     @Published var available: String?
     @Published var busy = false
-    var repo: String { (UserDefaults.standard.string(forKey: "repo") ?? "").trimmingCharacters(in: .whitespaces) }
+    private var latestAsset: GitHubReleaseAsset?
+    private var latestVersion: String?
 
-    private func fetch(_ file: String, _ done: @escaping (Data?) -> Void) {
-        guard repo.split(separator: "/").count == 2,
-              let url = URL(string: "https://raw.githubusercontent.com/\(repo)/main/\(file)") else { done(nil); return }
-        let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        URLSession.shared.dataTask(with: req) { d, r, _ in
-            DispatchQueue.main.async { done((r as? HTTPURLResponse)?.statusCode == 200 ? d : nil) }
+    func check() {
+        guard !busy else { return }
+        status = "Перевіряю GitHub Releases…"
+        available = nil
+        latestAsset = nil
+        latestVersion = nil
+        guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else {
+            status = "Некоректна адреса сервера оновлень"; return
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("FanControl-Updater", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            DispatchQueue.main.async {
+                guard error == nil, let data = data,
+                      (response as? HTTPURLResponse)?.statusCode == 200,
+                      let release = try? JSONDecoder().decode(GitHubRelease.self, from: data) else {
+                    self.status = "Не вдалося перевірити GitHub Releases. Перевір інтернет або доступність GitHub."
+                    return
+                }
+                let version = release.tag_name.hasPrefix("v") ? String(release.tag_name.dropFirst()) : release.tag_name
+                guard version.range(of: #"^\d+(\.\d+){1,3}$"#, options: .regularExpression) != nil else {
+                    self.status = "GitHub повернув реліз із некоректним номером версії"; return
+                }
+                guard let asset = release.assets.first(where: { $0.name == self.assetName }),
+                      let digest = asset.digest, digest.hasPrefix("sha256:"),
+                      digest.dropFirst(7).range(of: #"^[0-9a-fA-F]{64}$"#, options: .regularExpression) != nil else {
+                    self.status = "У релізі немає ZIP-файлу з SHA-256 digest. Оновлення недоступне."
+                    return
+                }
+                if version.compare(appVersion, options: .numeric) == .orderedDescending {
+                    self.latestAsset = asset
+                    self.latestVersion = version
+                    self.available = version
+                    self.status = "Доступна версія \(version)"
+                } else {
+                    self.status = "У вас остання версія \(appVersion)"
+                }
+            }
         }.resume()
     }
 
-    func check() {
-        status = "Шукаю оновлення…"; available = nil
-        fetch("version.txt") { d in
-            guard let d = d, let v = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-                self.status = "Не знайшов version.txt. Перевірте назву репозиторію та інтернет."; return
-            }
-            if v.compare(appVersion, options: .numeric) == .orderedDescending {
-                self.available = v; self.status = "Доступна версія \(v)"
-            } else { self.status = "У вас остання версія \(appVersion)" }
-        }
-    }
-
     func install() {
-        busy = true; status = "Завантажую…"
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/FanControlUpdate")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let files = ["main.swift", "build.sh"]
-        var got: [String: Data] = [:], left = files.count
-        for name in files {
-            fetch(name) { d in
-                got[name] = d; left -= 1
-                if left > 0 { return }
-                guard got.count == files.count,
-                      files.allSatisfy({ (try? got[$0]!.write(to: dir.appendingPathComponent($0))) != nil }) else {
-                    self.busy = false; self.status = "Не вдалося завантажити файли"; return
+        guard !busy, let asset = latestAsset, let version = latestVersion,
+              let url = URL(string: asset.browser_download_url), url.host == "github.com",
+              let expectedDigest = asset.digest?.replacingOccurrences(of: "sha256:", with: ""),
+              let expectedSize = asset.size, expectedSize > 0, expectedSize <= 250_000_000 else {
+            status = "Немає перевіреного пакета оновлення. Спочатку перевір оновлення ще раз."
+            return
+        }
+        busy = true
+        status = "Завантажую версію \(version)…"
+        let cache = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/FanControlUpdate", isDirectory: true)
+        do { try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true) }
+        catch {
+            busy = false; status = "Не вдалося створити теку для оновлення: \(error.localizedDescription)"; return
+        }
+        let zipURL = cache.appendingPathComponent("FanControl-macOS-Intel.zip")
+        try? FileManager.default.removeItem(at: zipURL)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
+        request.setValue("FanControl-Updater", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.downloadTask(with: request) { temporaryURL, response, error in
+            guard error == nil, let temporaryURL = temporaryURL,
+                  let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                DispatchQueue.main.async {
+                    self.busy = false
+                    self.status = "Не вдалося завантажити оновлення."
                 }
-                self.build(dir)
+                return
+            }
+            do {
+                try FileManager.default.moveItem(at: temporaryURL, to: zipURL)
+                let values = try zipURL.resourceValues(forKeys: [.fileSizeKey])
+                guard values.fileSize == expectedSize else { throw UpdateError.invalidSize }
+                let data = try Data(contentsOf: zipURL, options: .mappedIfSafe)
+                let actualDigest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                guard actualDigest.caseInsensitiveCompare(expectedDigest) == .orderedSame else {
+                    throw UpdateError.invalidDigest
+                }
+                DispatchQueue.main.async {
+                    self.prepareAndInstall(zipURL: zipURL, version: version, digest: expectedDigest)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.busy = false
+                    self.status = "Перевірка оновлення не пройдена: \(error.localizedDescription)"
+                    try? FileManager.default.removeItem(at: zipURL)
+                }
+            }
+        }.resume()
+    }
+
+    private func prepareAndInstall(zipURL: URL, version: String, digest: String) {
+        status = "Перевіряю пакет і сумісність…"
+        let cache = zipURL.deletingLastPathComponent()
+        let extraction = cache.appendingPathComponent("extracted-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: extraction, withIntermediateDirectories: true)
+            try run("/usr/bin/ditto", ["-x", "-k", zipURL.path, extraction.path])
+            let appURL = extraction.appendingPathComponent("FanControl.app", isDirectory: true)
+            guard FileManager.default.fileExists(atPath: appURL.appendingPathComponent("Contents/MacOS/FanControl").path),
+                  let bundle = Bundle(url: appURL),
+                  bundle.bundleIdentifier == "local.fancontrol",
+                  bundle.infoDictionary?["CFBundleShortVersionString"] as? String == version else {
+                throw UpdateError.invalidBundle
+            }
+            let executable = appURL.appendingPathComponent("Contents/MacOS/FanControl").path
+            let archs = try run("/usr/bin/lipo", ["-archs", executable])
+            guard archs.split(whereSeparator: { $0 == " " || $0 == "\n" }).contains("x86_64") else {
+                throw UpdateError.wrongArchitecture
+            }
+            _ = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path])
+            guard let installer = Bundle.main.url(forResource: "privileged-install", withExtension: "sh") else {
+                throw UpdateError.missingInstaller
+            }
+            status = "Підготовлено. Потрібне підтвердження адміністратора macOS…"
+            runPrivilegedInstaller(installer: installer, zipURL: zipURL, digest: digest, version: version)
+        } catch {
+            busy = false
+            status = "Оновлення зупинено: \(error.localizedDescription)"
+            try? FileManager.default.removeItem(at: extraction)
+        }
+    }
+
+    private func runPrivilegedInstaller(installer: URL, zipURL: URL, digest: String, version: String) {
+        let script = """
+        on run argv
+            set installerPath to item 1 of argv
+            set archivePath to item 2 of argv
+            set archiveDigest to item 3 of argv
+            set releaseVersion to item 4 of argv
+            do shell script "/bin/bash " & quoted form of installerPath & " " & quoted form of archivePath & " " & quoted form of archiveDigest & " " & quoted form of releaseVersion with administrator privileges
+        end run
+        """
+        DispatchQueue.global(qos: .userInitiated).async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", script, installer.path, zipURL.path, digest, version]
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = output
+            do {
+                try process.run()
+                process.waitUntilExit()
+                let result = output.fileHandleForReading.readDataToEndOfFile()
+                let detail = String(data: result, encoding: .utf8) ?? ""
+                DispatchQueue.main.async {
+                    self.busy = false
+                    if process.terminationStatus == 0 {
+                        self.status = "Версію \(version) встановлено. Перезапускаю FanControl…"
+                        let relaunch = Process()
+                        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+                        relaunch.arguments = ["-c", "sleep 2; /usr/bin/open -a /Applications/FanControl.app"]
+                        do {
+                            try relaunch.run()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
+                        } catch {
+                            self.status = "Оновлення встановлено. Відкрий FanControl з теки Програми."
+                        }
+                    } else {
+                        self.status = detail.isEmpty
+                            ? "Встановлення скасовано або завершилося помилкою. Попередня версія збережена."
+                            : "Встановлення не завершено: \(detail)"
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.busy = false
+                    self.status = "Не вдалося запустити встановлення: \(error.localizedDescription)"
+                }
             }
         }
     }
 
-    private func build(_ dir: URL) {
-        status = "Збираю нову версію, потім macOS запитає пароль…"
-        let log = dir.appendingPathComponent("update.log")
-        FileManager.default.createFile(atPath: log.path, contents: nil)
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/bash")
-        p.arguments = [dir.appendingPathComponent("build.sh").path]
-        p.standardInput = FileHandle.nullDevice
-        p.standardOutput = try? FileHandle(forWritingTo: log)
-        p.standardError = p.standardOutput
-        p.terminationHandler = { p in
-            DispatchQueue.main.async {
-                self.busy = false
-                if p.terminationStatus != 0 { self.status = "Оновлення не вдалося. Журнал: \(log.path)" }
-            }
+    private func run(_ executable: String, _ arguments: [String]) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let output = String(data: data, encoding: .utf8) ?? ""
+        guard process.terminationStatus == 0 else {
+            throw UpdateError.commandFailed(output.isEmpty ? executable : output)
         }
-        do { try p.run() } catch { busy = false; status = "Не вдалося запустити збірку" }
+        return output
+    }
+}
+
+private enum UpdateError: LocalizedError {
+    case invalidSize, invalidDigest, invalidBundle, wrongArchitecture, missingInstaller
+    case commandFailed(String)
+    var errorDescription: String? {
+        switch self {
+        case .invalidSize: return "Розмір завантаженого файлу не збігається з GitHub."
+        case .invalidDigest: return "SHA-256 не збігається з digest релізу."
+        case .invalidBundle: return "У пакеті немає коректного FanControl.app або версія не збігається."
+        case .wrongArchitecture: return "Ця збірка не призначена для Intel Mac."
+        case .missingInstaller: return "У встановленій програмі немає системного інсталятора."
+        case .commandFailed(let text): return "Команда перевірки не пройшла: \(text)"
+        }
     }
 }
 
 struct UpdateCard: View {
-    @StateObject var u = Updater()
-    @AppStorage("repo") var repo = ""
+    @StateObject private var updater = Updater()
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Версія \(appVersion)").font(.headline)
-            TextField("GitHub: користувач/репозиторій", text: $repo).textFieldStyle(.roundedBorder)
             HStack {
-                Button("Перевірити оновлення") { u.check() }
-                if let v = u.available { Button("Оновити до \(v)") { u.install() } }
-            }.disabled(u.busy)
-            Text(u.status).font(.callout).textSelection(.enabled)
-        }.frame(maxWidth: .infinity, alignment: .leading).card()
+                Text("Оновлення").font(.headline)
+                Spacer()
+                Text("v\(appVersion)").font(.caption).foregroundColor(.secondary)
+            }
+            HStack {
+                Button("Перевірити оновлення") { updater.check() }
+                if let version = updater.available {
+                    Button("Оновити до \(version)") { updater.install() }
+                }
+            }
+            .disabled(updater.busy)
+            if updater.busy { ProgressView().controlSize(.small) }
+            Text(updater.status.isEmpty ? "Оновлення надходять із GitHub Releases." : updater.status)
+                .font(.callout).textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
     }
 }
 
