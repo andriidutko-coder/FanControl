@@ -1122,14 +1122,42 @@ struct ContentView: View {
                         Text("Intel Mac · v\(appVersion)").font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                List(FanControlPage.allCases, selection: $selection) { page in
-                    Label(page.rawValue, systemImage: page.symbol)
-                        .tag(page)
-                        .padding(.vertical, 5)
+                VStack(spacing: 7) {
+                    ForEach(FanControlPage.allCases) { page in
+                        let selected = currentPage == page
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) { selection = page }
+                        } label: {
+                            HStack(spacing: 11) {
+                                Image(systemName: page.symbol)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(selected ? air : Color.white.opacity(0.62))
+                                    .frame(width: 22)
+                                Text(page.rawValue)
+                                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? .white : Color.white.opacity(0.76))
+                                Spacer(minLength: 4)
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 2).fill(air).frame(width: 3, height: 19)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 11)
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(LinearGradient(colors: [air.opacity(0.22), violet.opacity(0.15)],
+                                                             startPoint: .leading, endPoint: .trailing))
+                                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(air.opacity(0.26), lineWidth: 1))
+                                }
+                            }
+                            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .listStyle(.sidebar)
-                .scrollContentBackground(.hidden)
-                .background(Color.clear)
+                .padding(.top, 8)
                 Spacer(minLength: 4)
                 HStack(spacing: 8) {
                     Circle().fill(m.cpuMax > 90 ? Color.orange : Color.green).frame(width: 8, height: 8)
@@ -1138,8 +1166,10 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 10)
             }
-            .padding(.top, 18)
-            .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 245)
+            .padding(.horizontal, 14)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
+            .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 250)
             .background(LinearGradient(colors: [Color(red: 0.045, green: 0.065, blue: 0.12), Color(red: 0.10, green: 0.075, blue: 0.18), Color(red: 0.055, green: 0.12, blue: 0.17)], startPoint: .topLeading, endPoint: .bottomTrailing))
         } detail: {
             Group {
@@ -1179,7 +1209,7 @@ struct ContentView: View {
                                        startPoint: .topLeading, endPoint: .bottomTrailing))
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 780, minHeight: 620)
+        .frame(minWidth: 860, minHeight: 640)
         .tint(air)
         .preferredColorScheme(.dark)
     }
@@ -1190,8 +1220,9 @@ struct ContentView: View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 5) {
                 Text(currentPage.rawValue)
-                    .font(.system(size: 27, weight: .semibold, design: .rounded))
-                Text(currentPage.subtitle).font(.callout).foregroundStyle(.secondary)
+                    .font(.system(size: 28, weight: .bold, design: .rounded))
+                    .foregroundStyle(Color.white.opacity(0.96))
+                Text(currentPage.subtitle).font(.callout).foregroundStyle(Color.white.opacity(0.58))
             }
             Spacer()
             Button {
@@ -1202,7 +1233,12 @@ struct ContentView: View {
             .buttonStyle(.bordered)
             .help("Оновити показники AppleSMC")
         }
-        .padding(.bottom, 2)
+        .padding(.bottom, 5)
+        .overlay(alignment: .bottomLeading) {
+            Capsule().fill(LinearGradient(colors: [air, violet], startPoint: .leading, endPoint: .trailing))
+                .frame(width: 54, height: 3)
+                .offset(y: 8)
+        }
     }
 
     @ViewBuilder
@@ -1380,10 +1416,11 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, minHeight: 136, alignment: .leading)
         .padding(18)
-        .background(LinearGradient(colors: [panelRaised, air.opacity(0.075)],
+        .background(LinearGradient(colors: [panelRaised, air.opacity(0.10), violet.opacity(0.045)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing),
                     in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(air.opacity(0.20), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(air.opacity(0.22), lineWidth: 1))
+        .shadow(color: air.opacity(0.06), radius: 12, x: 0, y: 5)
     }
 
     private func sectionTitle(_ title: String, subtitle: String) -> some View {
@@ -1467,8 +1504,9 @@ struct ContentView: View {
                 .monospacedDigit()
                 .foregroundStyle(heat(m.temps[key] ?? 0))
         }
-        .padding(.horizontal, 8).padding(.vertical, 9)
-        .overlay(alignment: .bottom) { Divider().overlay(Color.white.opacity(0.06)) }
+        .padding(.horizontal, 10).padding(.vertical, 11)
+        .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(alignment: .bottom) { Divider().overlay(Color.white.opacity(0.035)) }
     }
 
     private func fanCard(_ fan: Fan, _ setting: Binding<FanSetting>) -> some View {
