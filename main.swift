@@ -241,12 +241,120 @@ final class Model: ObservableObject {
     private var onBattery: Bool?
     private var diagnosticEvents: [String] = []
     private var lastRefreshAt = Date.distantPast
+    @Published private(set) var isRecordingDiagnosticSession = false
+    @Published private(set) var diagnosticSessionSampleCount = 0
+    private var diagnosticSessionTimer: Timer?
+    private var diagnosticSessionStartedAt: Date?
+    private var diagnosticSessionEndedAt: Date?
+    private var diagnosticSessionSamples: [[String: Any]] = []
+    private var diagnosticSessionEvents: [String] = []
+    private let diagnosticSessionMaximumSamples = 900
 
     private func recordDiagnosticEvent(_ message: String) {
         let timestamp = ISO8601DateFormatter().string(from: Date())
-        diagnosticEvents.append("\(timestamp) \(message)")
+        let event = "\(timestamp) \(message)"
+        diagnosticEvents.append(event)
         if diagnosticEvents.count > 200 {
             diagnosticEvents.removeFirst(diagnosticEvents.count - 200)
+        }
+        if isRecordingDiagnosticSession {
+            diagnosticSessionEvents.append(event)
+        }
+    }
+
+    func startDiagnosticSession() {
+        guard !isRecordingDiagnosticSession else { return }
+        diagnosticSessionSamples.removeAll(keepingCapacity: true)
+        diagnosticSessionEvents.removeAll(keepingCapacity: true)
+        diagnosticSessionSampleCount = 0
+        diagnosticSessionStartedAt = Date()
+        diagnosticSessionEndedAt = nil
+        isRecordingDiagnosticSession = true
+        recordDiagnosticEvent("Початок запису діагностичної сесії")
+        captureDiagnosticSessionSample()
+        diagnosticSessionTimer?.invalidate()
+        diagnosticSessionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.captureDiagnosticSessionSample()
+        }
+    }
+
+    func stopDiagnosticSession() {
+        guard isRecordingDiagnosticSession else { return }
+        diagnosticSessionTimer?.invalidate()
+        diagnosticSessionTimer = nil
+        if diagnosticSessionSamples.count < diagnosticSessionMaximumSamples {
+            captureDiagnosticSessionSample()
+        }
+        diagnosticSessionEndedAt = Date()
+        recordDiagnosticEvent("Завершення запису діагностичної сесії")
+        isRecordingDiagnosticSession = false
+    }
+
+    private func captureDiagnosticSessionSample() {
+        guard isRecordingDiagnosticSession else { return }
+        if diagnosticSessionSamples.count >= diagnosticSessionMaximumSamples {
+            recordDiagnosticEvent("Досягнуто ліміт запису 15 хвилин")
+            stopDiagnosticSession()
+            return
+        }
+
+        let timestamp = Date()
+        let sensorKeys = sensors.map { $0.0 }.filter { $0 != "CPU" }
+        var temperatureValues: [String: Any] = [:]
+        for key in sensorKeys {
+            if let value = smc.read(key), value.isFinite {
+                temperatureValues[key] = value
+            } else {
+                temperatureValues[key] = NSNull()
+            }
+        }
+        let cpuValues = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"].compactMap { smc.read($0) }
+            .filter { $0.isFinite && $0 > 5 && $0 < 125 }
+        temperatureValues["CPU"] = (cpuValues.max() as Any?) ?? NSNull()
+
+        let fanValues: [[String: Any]] = fans.map { fan in
+            func value(_ suffix: String) -> Any {
+                guard let result = smc.read("F\(fan.id)\(suffix)"), result.isFinite else { return NSNull() }
+                return result
+            }
+            return [
+                "index": fan.id,
+                "actualRPM": value("Ac"),
+                "minimumRPM": value("Mn"),
+                "maximumRPM": value("Mx"),
+                "targetRPM": value("Tg"),
+                "hardwareMode": value("Md"),
+                "guiTargetRPM": fan.target.isFinite ? (fan.target as Any) : NSNull(),
+                "actualValid": fan.actualValid,
+                "limitsValid": fan.limitsValid
+            ]
+        }
+        let settingValues: [[String: Any]] = settings.enumerated().map { index, setting in
+            [
+                "fanIndex": index,
+                "mode": setting.mode,
+                "modeName": setting.mode == 0 ? "auto" : setting.mode == 1 ? "manual" : "curve",
+                "manualRPM": setting.mode == 1 && setting.rpm.isFinite ? (setting.rpm as Any) : NSNull(),
+                "sensor": setting.sensor,
+                "curvePercent": setting.curve
+            ]
+        }
+        let commandData = FileManager.default.contents(atPath: commandPath)
+        let command = commandData.flatMap { try? JSONDecoder().decode(Command.self, from: $0) }
+        diagnosticSessionSamples.append([
+            "timestamp": ISO8601DateFormatter().string(from: timestamp),
+            "unixTime": timestamp.timeIntervalSince1970,
+            "cpuMaxCelsius": temperatureValues["CPU"] ?? NSNull(),
+            "temperaturesCelsius": temperatureValues,
+            "fans": fanValues,
+            "settings": settingValues,
+            "command": command.map { ["timestamp": $0.time, "ageSeconds": timestamp.timeIntervalSince1970 - $0.time, "requestedRPM": $0.rpm] as [String: Any] } as Any? ?? NSNull()
+        ])
+        diagnosticSessionSampleCount = diagnosticSessionSamples.count
+
+        if diagnosticSessionSamples.count >= diagnosticSessionMaximumSamples {
+            recordDiagnosticEvent("Досягнуто ліміт запису 15 хвилин")
+            stopDiagnosticSession()
         }
     }
 
@@ -365,14 +473,38 @@ final class Model: ObservableObject {
             "independentPowermetricsNotAutomaticallyCollected": true
         ]
 
+        let sessionReport: Any
+        if let startedAt = diagnosticSessionStartedAt {
+            let helperLogPath = isTestBuild
+                ? "/Library/Logs/FanControl-Test-Helper.log"
+                : "/Library/Logs/FanControl-Helper.log"
+            let helperLogTail = ((try? String(contentsOfFile: helperLogPath, encoding: .utf8)) ?? "")
+                .split(separator: "\n").suffix(500).map(String.init)
+            sessionReport = [
+                "recording": isRecordingDiagnosticSession,
+                "startedAt": ISO8601DateFormatter().string(from: startedAt),
+                "endedAt": diagnosticSessionEndedAt.map { ISO8601DateFormatter().string(from: $0) } as Any? ?? NSNull(),
+                "durationSeconds": max(0, (diagnosticSessionEndedAt ?? Date()).timeIntervalSince(startedAt)),
+                "sampleIntervalSeconds": 1,
+                "sampleCount": diagnosticSessionSamples.count,
+                "maximumSamples": diagnosticSessionMaximumSamples,
+                "events": diagnosticSessionEvents,
+                "helperLogTail": helperLogTail,
+                "samples": diagnosticSessionSamples
+            ] as [String: Any]
+        } else {
+            sessionReport = NSNull()
+        }
+
         let report: [String: Any] = [
-            "schemaVersion": 2,
+            "schemaVersion": 3,
             "generatedAt": ISO8601DateFormatter().string(from: Date()),
             "app": appReport,
             "system": systemReport,
             "telemetry": telemetryReport,
             "control": controlReport,
             "diagnosticEvents": diagnosticEvents,
+            "diagnosticSession": sessionReport,
             "privacy": privacyReport
         ]
 
@@ -1071,10 +1203,43 @@ struct DiagnosticReportCard: View {
                     status = "Введи новий Fine-grained token. Старий буде замінено після збереження."
                 }
             }
+            HStack(spacing: 10) {
+                Button {
+                    m.startDiagnosticSession()
+                    status = "Запис розпочато. Зміни режим, навантаження та дочекайся охолодження."
+                } label: {
+                    Label("Почати запис", systemImage: "record.circle")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(rose)
+                .disabled(m.isRecordingDiagnosticSession)
+
+                Button {
+                    m.stopDiagnosticSession()
+                    status = "Запис завершено. Тепер можна сформувати й надіслати звіт."
+                } label: {
+                    Label("Зупинити", systemImage: "stop.circle")
+                }
+                .buttonStyle(.bordered)
+                .disabled(!m.isRecordingDiagnosticSession)
+            }
+            HStack(spacing: 8) {
+                Circle().fill(m.isRecordingDiagnosticSession ? rose : mint).frame(width: 8, height: 8)
+                Text(m.isRecordingDiagnosticSession
+                     ? "Йде запис · \(m.diagnosticSessionSampleCount) вимірювань"
+                     : (m.diagnosticSessionSampleCount > 0
+                        ? "Запис збережено · \(m.diagnosticSessionSampleCount) вимірювань"
+                        : "Запис не розпочато"))
+                    .font(.caption).foregroundColor(.secondary).monospacedDigit()
+            }
             Button(uploading ? "Надсилаю звіт…" : "Створити звіт і відправити на GitHub") {
                 uploadReport()
             }
-            .disabled(uploading || !tokenSaved)
+            .disabled(uploading || !tokenSaved || m.isRecordingDiagnosticSession)
+            if m.isRecordingDiagnosticSession {
+                Text("Зупини запис перед надсиланням. Максимальна тривалість 15 хвилин, інтервал приблизно 1 секунда.")
+                    .font(.caption2).foregroundColor(.orange)
+            }
             if uploading { ProgressView().controlSize(.small) }
             if !status.isEmpty {
                 Text(status).font(.caption).textSelection(.enabled)
@@ -1091,7 +1256,7 @@ struct DiagnosticReportCard: View {
     }
 
     private func uploadReport() {
-        guard !uploading else { return }
+        guard !uploading, !m.isRecordingDiagnosticSession else { return }
         do {
             let report = try m.makeDiagnosticReportData()
             uploading = true
