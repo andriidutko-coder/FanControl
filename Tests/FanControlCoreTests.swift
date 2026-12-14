@@ -106,6 +106,23 @@ struct FanControlCoreTests {
                "unknown mode fails safe")
     }
 
+    static func testThermalSafetyOverride() {
+        expect(!FanControlCore.thermalSafetyOverrideActive(temperature: 84.9, currentlyActive: false),
+               "thermal override stays off below engagement threshold")
+        expect(FanControlCore.thermalSafetyOverrideActive(temperature: 85, currentlyActive: false),
+               "thermal override engages at 85C")
+        expect(FanControlCore.thermalSafetyOverrideActive(temperature: 82, currentlyActive: true),
+               "thermal override remains active inside hysteresis band")
+        expect(!FanControlCore.thermalSafetyOverrideActive(temperature: 78, currentlyActive: true),
+               "thermal override releases at 78C")
+        expect(FanControlCore.thermalSafetyOverrideActive(temperature: 100, currentlyActive: false),
+               "thermal override engages at 100C")
+        expect(!FanControlCore.thermalSafetyOverrideActive(temperature: .nan, currentlyActive: true),
+               "invalid temperature disables forced override")
+        expect(!FanControlCore.thermalSafetyOverrideActive(temperature: 125, currentlyActive: true),
+               "out-of-range temperature disables forced override")
+    }
+
     static func testPowermetricsParser() {
         let systemSample = """
         **** SMC sensors ****
@@ -157,8 +174,11 @@ struct FanControlCoreTests {
                                                   cpuReadings: []) == nil,
                "reject missing CPU telemetry")
         expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
-                                                  cpuReadings: [55, 95]) == nil,
-               "reject CPU telemetry at thermal safety threshold")
+                                                  cpuReadings: [55, 95]) == [1800, 2200],
+               "accept valid high CPU telemetry at thermal threshold")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: [55, 100.5]) == [1800, 2200],
+               "accept valid CPU telemetry above 100C for emergency fan command")
         expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
                                                   cpuReadings: [55, 130]) == nil,
                "reject extreme CPU telemetry instead of filtering it out")
@@ -210,6 +230,7 @@ struct FanControlCoreTests {
         testSettingsNormalization()
         testCurveInterpolation()
         testTargetRPM()
+        testThermalSafetyOverride()
         testPowermetricsParser()
         testDaemonCommandValidation()
         testFanCountResolution()

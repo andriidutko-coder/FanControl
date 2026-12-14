@@ -237,6 +237,7 @@ final class Model: ObservableObject {
     var sleeping = false
     private var last: [Int: Double] = [:]
     private var hotTicks = 0
+    @Published private(set) var thermalSafetyActive = false
     private var lastAlert = Date.distantPast
     private var onBattery: Bool?
     private var diagnosticEvents: [String] = []
@@ -348,6 +349,7 @@ final class Model: ObservableObject {
             "temperaturesCelsius": temperatureValues,
             "fans": fanValues,
             "settings": settingValues,
+            "thermalSafetyActive": thermalSafetyActive,
             "command": command.map { ["timestamp": $0.time, "ageSeconds": timestamp.timeIntervalSince1970 - $0.time, "requestedRPM": $0.rpm] as [String: Any] } as Any? ?? NSNull()
         ])
         diagnosticSessionSampleCount = diagnosticSessionSamples.count
@@ -672,26 +674,53 @@ final class Model: ObservableObject {
         recordDiagnosticEvent("Незалежну перевірку powermetrics завершено")
     }
 
-    var cpuMax: Double { temps.filter { $0.key.hasPrefix("TC") && $0.value < 120 }.values.max() ?? 0 }
+    var cpuMax: Double { temps.filter { $0.key.hasPrefix("TC") && $0.value > 5 && $0.value < 125 }.values.max() ?? 0 }
 
     func apply(ramp: Bool = false) {
         guard settings.count == fans.count, !sleeping else { return }
 
-        // Without a trustworthy CPU temperature, never keep a forced fan speed.
-        guard cpuMax > 5, cpuMax < 120 else {
-            let safe = fans.map { _ in 0.0 }
+        // Missing or invalid CPU telemetry returns control to macOS rather than
+        // leaving a forced manual command active.
+        guard cpuMax > 5, cpuMax < 125 else {
+            if thermalSafetyActive {
+                thermalSafetyActive = false
+                recordDiagnosticEvent("Тепловий захист вимкнено: немає достовірної температури CPU")
+            }
             for i in fans.indices { fans[i].target = 0 }
-            send(safe)
+            send(fans.map { _ in 0.0 })
             return
+        }
+
+        let wasActive = thermalSafetyActive
+        thermalSafetyActive = FanControlCore.thermalSafetyOverrideActive(
+            temperature: cpuMax,
+            currentlyActive: thermalSafetyActive
+        )
+        if thermalSafetyActive != wasActive {
+            recordDiagnosticEvent(thermalSafetyActive
+                ? "ТЕПЛОВИЙ ЗАХИСТ: CPU >= 85°C, встановлено максимальні оберти"
+                : "ТЕПЛОВИЙ ЗАХИСТ: CPU <= 78°C, повернення до вибраного режиму")
         }
 
         var out: [Double] = []
         for fan in fans {
-            let setting = settings[fan.id]
-            guard fan.limitsValid, fan.actualValid else {
+            guard fan.limitsValid else {
                 out.append(0)
                 continue
             }
+            // The emergency path needs valid fan limits, not a valid current RPM reading.
+            // It bypasses the normal ramp limiter and overrides Auto, Curve and Manual.
+            if thermalSafetyActive {
+                last[fan.id] = fan.max
+                out.append(fan.max)
+                continue
+            }
+            guard fan.actualValid else {
+                out.append(0)
+                continue
+            }
+
+            let setting = settings[fan.id]
             guard var target = FanControlCore.targetRPM(
                 setting: setting,
                 minimum: fan.min,
@@ -711,7 +740,7 @@ final class Model: ObservableObject {
                     target = last[fan.id] ?? fan.actual
                 }
             }
-            out.append(cpuMax >= 95 ? 0 : Swift.min(Swift.max(target, fan.min), fan.max))
+            out.append(Swift.min(Swift.max(target, fan.min), fan.max))
         }
         for i in fans.indices { fans[i].target = out[i] }
         send(out)
@@ -1777,9 +1806,9 @@ struct ContentView: View {
                 }
                 Spacer(minLength: 8)
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text(setting.wrappedValue.mode == 0 ? "АВТО" : setting.wrappedValue.mode == 1 ? "РУЧНИЙ" : "КРИВА")
+                    Text(m.thermalSafetyActive ? "ЗАХИСТ CPU" : setting.wrappedValue.mode == 0 ? "АВТО" : setting.wrappedValue.mode == 1 ? "РУЧНИЙ" : "КРИВА")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(setting.wrappedValue.mode == 0 ? .secondary : air)
+                        .foregroundStyle(m.thermalSafetyActive ? rose : (setting.wrappedValue.mode == 0 ? .secondary : air))
                     Text("Мін. \(Int(fan.min))").font(.caption2).foregroundStyle(.tertiary)
                     Text("Макс. \(Int(fan.max))").font(.caption2).foregroundStyle(.tertiary)
                 }

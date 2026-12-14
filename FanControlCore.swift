@@ -32,6 +32,12 @@ enum FanControlCore {
         }
     }
 
+    // Engage before the CPU reaches its critical thermal range; release with hysteresis.
+    static func thermalSafetyOverrideActive(temperature: Double, currentlyActive: Bool) -> Bool {
+        guard temperature.isFinite, temperature > 5, temperature < 125 else { return false }
+        return currentlyActive ? temperature > 78 : temperature >= 85
+    }
+
     static func interpolate(_ temperature: Double, curve: [Double]) -> Double? {
         guard temperature.isFinite,
               curve.count == curveTemperatures.count,
@@ -122,7 +128,7 @@ extension FanControlCore {
               command.time <= now,
               now - command.time < 10,
               !cpuReadings.isEmpty,
-              cpuReadings.allSatisfy({ $0.isFinite && $0 > 5 && $0 < 95 }),
+              cpuReadings.allSatisfy({ $0.isFinite && $0 > 5 && $0 < 125 }),
               command.rpm.count == fanCount,
               command.rpm.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 20000 }) else {
             return nil
