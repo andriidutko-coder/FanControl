@@ -1126,44 +1126,38 @@ struct ContentView: View {
                 }
             }
             Divider().overlay(Color.white.opacity(0.08))
-            if fanLimitsValid(fan) && fanRPMValid(fan) {
-                Picker("Режим", selection: setting.mode) {
-                    Text("Авто").tag(0)
-                    Text("Фіксовані").tag(1)
-                    Text("За датчиком").tag(2)
-                }
-                .pickerStyle(.segmented)
-                if setting.wrappedValue.mode == 1 {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("Цільова швидкість").font(.subheadline)
-                            Spacer()
-                            Text("\(Int(setting.wrappedValue.rpm)) RPM")
-                                .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                                .foregroundStyle(air).monospacedDigit()
-                        }
-                        Slider(value: setting.rpm, in: fan.min...Swift.max(fan.max, fan.min + 1))
-                        HStack {
-                            Text("\(Int(fan.min)) RPM")
-                            Spacer()
-                            Text("\(Int(fan.max)) RPM")
-                        }.font(.caption2).foregroundStyle(.tertiary)
+            Picker("Режим", selection: setting.mode) {
+                Text("Авто").tag(0)
+                Text("Фіксовані").tag(1)
+                Text("За датчиком").tag(2)
+            }
+            .pickerStyle(.segmented)
+            if setting.wrappedValue.mode == 1 {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Цільова швидкість").font(.subheadline)
+                        Spacer()
+                        Text("\(Int(setting.wrappedValue.rpm)) RPM")
+                            .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                            .foregroundStyle(air).monospacedDigit()
                     }
+                    Slider(value: setting.rpm, in: fan.min...Swift.max(fan.max, fan.min + 1))
+                    HStack {
+                        Text("\(Int(fan.min)) RPM")
+                        Spacer()
+                        Text("\(Int(fan.max)) RPM")
+                    }.font(.caption2).foregroundStyle(.tertiary)
                 }
-                if setting.wrappedValue.mode == 2 {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Picker("Датчик", selection: setting.sensor) {
-                            ForEach(m.keys, id: \.self) { key in
-                                Text(key == "CPU" ? label(key) : "\(label(key)) · \(key)").tag(key)
-                            }
+            }
+            if setting.wrappedValue.mode == 2 {
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("Датчик", selection: setting.sensor) {
+                        ForEach(m.keys, id: \.self) { key in
+                            Text(key == "CPU" ? label(key) : "\(label(key)) · \(key)").tag(key)
                         }
-                        CurveEditor(values: setting.curve)
                     }
+                    CurveEditor(values: setting.curve)
                 }
-            } else {
-                Label("Керування заблоковане: немає достовірних RPM або меж вентилятора.",
-                      systemImage: "lock.fill")
-                    .font(.caption).foregroundStyle(.orange)
             }
         }
         .padding(20)
