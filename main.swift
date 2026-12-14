@@ -314,6 +314,12 @@ final class Model: ObservableObject {
         let cpuValues = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"].compactMap { smc.read($0) }
             .filter { $0.isFinite && $0 > 5 && $0 < 125 }
         temperatureValues["CPU"] = (cpuValues.max() as Any?) ?? NSNull()
+        let gpuValues = ["TG0P", "TG0D", "TGDD"].compactMap { key -> Double? in
+            guard let value = temperatureValues[key] as? Double,
+                  value.isFinite, value > 5, value < 125 else { return nil }
+            return value
+        }
+        temperatureValues["GPU"] = (gpuValues.max() as Any?) ?? NSNull()
 
         let fanValues: [[String: Any]] = fans.map { fan in
             func value(_ suffix: String) -> Any {
