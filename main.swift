@@ -1719,9 +1719,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #if FANCONTROL_TESTING
     private func installTestHelperIfNeeded() {
         guard !FileManager.default.fileExists(atPath: helperPath) else { return }
-        guard !productionHelperIsLoaded() else {
-            model.message = "Тестове керування заблоковане: спочатку зупини production Helper стабільної версії."
-            return
+        if productionHelperIsLoaded() {
+            let alert = NSAlert()
+            alert.messageText = "Тимчасово призупинити стабільний Helper?"
+            alert.informativeText = "Для тесту потрібен лише один системний процес керування вентиляторами. Після підтвердження macOS тестова збірка тимчасово зупинить Helper стабільної версії та запустить ізольований тестовий Helper. Файли стабільної версії залишаться на місці."
+            alert.addButton(withTitle: "Продовжити тест")
+            alert.addButton(withTitle: "Скасувати")
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                model.message = "Тестове керування не встановлено. Стабільний Helper залишився без змін."
+                return
+            }
         }
         guard let installer = Bundle.main.url(forResource: "install-helper", withExtension: "sh"),
               let executable = Bundle.main.executableURL else {
@@ -1761,7 +1768,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let self else { return }
                     if process.terminationStatus == 0,
                        FileManager.default.fileExists(atPath: helperPath) {
-                        self.model.message = "Тестовий Helper встановлено й запущено. Тепер можна перевіряти ручне керування."
+                        self.model.message = "Тестовий Helper встановлено й запущено. Стабільний Helper тимчасово призупинено. Тепер можна перевіряти ручне керування."
                         self.model.apply()
                     } else {
                         self.model.message = detail.isEmpty

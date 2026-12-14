@@ -194,12 +194,19 @@ LABEL="$5"
 OWNER_UID="$6"
 OWNER_GID="$7"
 TEST_BUILD="$8"
+PRODUCTION_PLIST="/Library/LaunchDaemons/local.fancontrol.helper.plist"
+PRODUCTION_WAS_LOADED=0
 
 [[ -x "$SOURCE" ]] || { echo "Не знайдено виконуваний файл тестової програми." >&2; exit 1; }
 [[ "$OWNER_UID" =~ ^[0-9]+$ && "$OWNER_GID" =~ ^[0-9]+$ ]] || { echo "Некоректний власник каталогу команд." >&2; exit 1; }
 if [[ "$TEST_BUILD" == "1" ]] && /bin/launchctl print system/local.fancontrol.helper >/dev/null 2>&1; then
-  echo "Спочатку закрий production FanControl і зупини його системний Helper. Тестовий Helper не можна запускати паралельно." >&2
-  exit 1
+  [[ -f "$PRODUCTION_PLIST" ]] || { echo "Production Helper активний, але його LaunchDaemon plist не знайдено. Зупини тестування й перевір стабільну інсталяцію." >&2; exit 1; }
+  PRODUCTION_WAS_LOADED=1
+  /bin/launchctl bootout system "$PRODUCTION_PLIST"
+  if /bin/launchctl print system/local.fancontrol.helper >/dev/null 2>&1; then
+    echo "Не вдалося безпечно зупинити production Helper." >&2
+    exit 1
+  fi
 fi
 
 HELPER_DIR="$(dirname "$HELPER")"
@@ -221,6 +228,9 @@ rollback() {
     if [[ "$HAD_PLIST" -eq 1 ]]; then
       /bin/cp -p "$BACKUP/daemon.plist" "$PLIST"
       /bin/launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || true
+    fi
+    if [[ "$PRODUCTION_WAS_LOADED" -eq 1 ]]; then
+      /bin/launchctl bootstrap system "$PRODUCTION_PLIST" >/dev/null 2>&1 || true
     fi
   fi
   /bin/rm -rf "$BACKUP"
