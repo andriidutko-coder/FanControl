@@ -1885,7 +1885,7 @@ func runDaemon() -> Never {
             }
             usleep(50_000)
         }
-        let observed = smc.read(key).map(String.init) ?? "unreadable"
+        let observed = smc.read(key).map { String($0) } ?? "unreadable"
         helperLog("READBACK TIMEOUT key=\(key) expected=\(expected) observed=\(observed)")
         return false
     }
