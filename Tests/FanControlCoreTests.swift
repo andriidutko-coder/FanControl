@@ -160,6 +160,9 @@ struct FanControlCoreTests {
                                                   cpuReadings: [55, 95]) == nil,
                "reject CPU telemetry at thermal safety threshold")
         expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: [55, 130]) == nil,
+               "reject extreme CPU telemetry instead of filtering it out")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
                                                   cpuReadings: [55, .nan]) == nil,
                "reject invalid CPU telemetry")
         let badRPM = Command(time: 100, rpm: [1800, .infinity])
