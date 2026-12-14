@@ -1907,13 +1907,22 @@ func runDaemon() -> Never {
         let maximumKey = "F\(index)Mx"
         let actualKey = "F\(index)Ac"
         let targetKey = "F\(index)Tg"
-        guard rpm.isFinite, rpm > 0,
-              let minimum = smc.read(minimumKey),
+        guard rpm.isFinite, rpm > 0 else {
+            helperLog("PREFLIGHT FAILED fan=\(index): invalid requested RPM \(rpm)")
+            return false
+        }
+        guard let minimum = smc.read(minimumKey),
               let maximum = smc.read(maximumKey),
-              let actual = smc.read(actualKey),
-              minimum.isFinite, maximum.isFinite, actual.isFinite,
+              let actual = smc.read(actualKey) else {
+            helperLog("PREFLIGHT FAILED fan=\(index): unreadable min/max/actual SMC keys")
+            return false
+        }
+        guard minimum.isFinite, maximum.isFinite, actual.isFinite,
               minimum >= 0, maximum >= minimum,
-              actual >= 0, actual <= 20000 else { return false }
+              actual >= 0, actual <= 20000 else {
+            helperLog("PREFLIGHT FAILED fan=\(index): invalid limits min=\(minimum) max=\(maximum) actual=\(actual)")
+            return false
+        }
 
         let modeKey = "F\(index)Md"
         if smc.read(modeKey) != nil {
@@ -2013,6 +2022,7 @@ func runDaemon() -> Never {
     }
     term.resume()
 
+    helperLog("HELPER STARTED build=\(appDisplayName) source=\(sourceVersion) fans=\(currentFanIndices())")
     // On launch, clear forced mode before accepting any GUI command.
     _ = set([], fanIndices: currentFanIndices())
 
@@ -2046,6 +2056,7 @@ func runDaemon() -> Never {
             _ = set([], fanIndices: fanIndices)
             return
         }
+        helperLog("COMMAND ACCEPTED rpm=\(acceptedRPM)")
         _ = set(acceptedRPM, fanIndices: fanIndices)
     }
     RunLoop.main.add(timer, forMode: .common)
