@@ -202,11 +202,6 @@ PRODUCTION_WAS_LOADED=0
 if [[ "$TEST_BUILD" == "1" ]] && /bin/launchctl print system/local.fancontrol.helper >/dev/null 2>&1; then
   [[ -f "$PRODUCTION_PLIST" ]] || { echo "Production Helper активний, але його LaunchDaemon plist не знайдено. Зупини тестування й перевір стабільну інсталяцію." >&2; exit 1; }
   PRODUCTION_WAS_LOADED=1
-  /bin/launchctl bootout system "$PRODUCTION_PLIST"
-  if /bin/launchctl print system/local.fancontrol.helper >/dev/null 2>&1; then
-    echo "Не вдалося безпечно зупинити production Helper." >&2
-    exit 1
-  fi
 fi
 
 HELPER_DIR="$(dirname "$HELPER")"
@@ -237,6 +232,15 @@ rollback() {
   exit "$result"
 }
 trap rollback ERR
+
+# Pause the production daemon only after rollback protection is active.
+if [[ "$PRODUCTION_WAS_LOADED" -eq 1 ]]; then
+  /bin/launchctl bootout system "$PRODUCTION_PLIST"
+  if /bin/launchctl print system/local.fancontrol.helper >/dev/null 2>&1; then
+    echo "Не вдалося безпечно зупинити production Helper." >&2
+    false
+  fi
+fi
 
 /bin/mkdir -p "$HELPER_DIR" "$PLIST_DIR" "$SUPPORT_DIR"
 /usr/sbin/chown "$OWNER_UID:$OWNER_GID" "$SUPPORT_DIR"
