@@ -232,7 +232,7 @@ trap rollback ERR
 /usr/sbin/chown "$OWNER_UID:$OWNER_GID" "$SUPPORT_DIR"
 /bin/chmod 755 "$SUPPORT_DIR"
 /bin/launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
-/usr/sbin/install -o root -g wheel -m 755 "$SOURCE" "$HELPER.new"
+/usr/bin/install -o root -g wheel -m 755 "$SOURCE" "$HELPER.new"
 /bin/mv -f "$HELPER.new" "$HELPER"
 
 /bin/cat > "$PLIST" << DAEMON
