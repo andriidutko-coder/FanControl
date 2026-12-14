@@ -1820,11 +1820,20 @@ func runDaemon() -> Never {
             let value = position < rpm.count ? rpm[position] : 0
             if value.isFinite, value > 0 {
                 if !setManual(index, rpm: value) {
-                    _ = setAuto(index)
                     allSucceeded = false
+                    break
                 }
             } else if !setAuto(index) {
                 allSucceeded = false
+                break
+            }
+        }
+
+        // Fan control is an all-or-Auto operation. Never leave an earlier fan
+        // forced manually if a later fan failed its mode or target read-back.
+        if !allSucceeded {
+            for index in fanIndices {
+                _ = setAuto(index)
             }
         }
         return allSucceeded
