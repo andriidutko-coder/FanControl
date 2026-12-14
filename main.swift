@@ -1804,21 +1804,29 @@ func runDaemon() -> Never {
         return Array(0..<smc.fanCount())
     }
 
+    // SMC writes can become visible to reads asynchronously. Poll briefly
+    // instead of treating an immediate stale read as a rejected write.
+    func waitForSMCValue(_ key: String, expected: Double, tolerance: Double = 0.5) -> Bool {
+        for _ in 0..<20 {
+            if let value = smc.read(key), value.isFinite,
+               abs(value - expected) <= tolerance {
+                return true
+            }
+            usleep(50_000)
+        }
+        return false
+    }
+
     func setAuto(_ index: Int) -> Bool {
         let modeKey = "F\(index)Md"
         if smc.read(modeKey) != nil {
-            guard smc.write(modeKey, 0),
-                  let mode = smc.read(modeKey), mode.isFinite, mode == 0 else { return false }
-            return true
+            return smc.write(modeKey, 0) && waitForSMCValue(modeKey, expected: 0)
         }
         guard let state = smc.read("FS! "), state.isFinite,
               state >= 0, state <= 255, state.rounded() == state else { return false }
         let newState = Int(state) & ~(1 << index)
-        guard smc.write("FS! ", Double(newState)),
-              let verified = smc.read("FS! "), verified.isFinite,
-              verified >= 0, verified <= 255,
-              (Int(verified) & (1 << index)) == 0 else { return false }
-        return true
+        return smc.write("FS! ", Double(newState))
+            && waitForSMCValue("FS! ", expected: Double(newState))
     }
 
     func setManual(_ index: Int, rpm: Double) -> Bool {
@@ -1837,21 +1845,18 @@ func runDaemon() -> Never {
         let modeKey = "F\(index)Md"
         if smc.read(modeKey) != nil {
             guard smc.write(modeKey, 1),
-                  let mode = smc.read(modeKey), mode.isFinite, mode == 1 else { return false }
+                  waitForSMCValue(modeKey, expected: 1) else { return false }
         } else {
             guard let state = smc.read("FS! "), state.isFinite,
                   state >= 0, state <= 255, state.rounded() == state else { return false }
             let newState = Int(state) | (1 << index)
             guard smc.write("FS! ", Double(newState)),
-                  let verified = smc.read("FS! "), verified.isFinite,
-                  verified >= 0, verified <= 255,
-                  (Int(verified) & (1 << index)) != 0 else { return false }
+                  waitForSMCValue("FS! ", expected: Double(newState)) else { return false }
         }
 
         let target = min(max(rpm, minimum), maximum)
         guard smc.write(targetKey, target),
-              let applied = smc.read(targetKey), applied.isFinite,
-              abs(applied - target) <= 2 else {
+              waitForSMCValue(targetKey, expected: target, tolerance: 2) else {
             _ = setAuto(index)
             return false
         }
