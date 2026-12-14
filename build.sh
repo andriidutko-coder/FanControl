@@ -220,7 +220,7 @@ rollback() {
     /bin/launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
     /bin/rm -f "$HELPER" "$PLIST" "$HELPER.new"
     if [[ "$HAD_HELPER" -eq 1 ]]; then /bin/cp -p "$BACKUP/helper" "$HELPER"; fi
-    if [[ "$HAD_PLIST" -eq 1 ]]; then
+    if [[ "$HAD_PLIST" -eq 1 && "$HAD_HELPER" -eq 1 ]]; then
       /bin/cp -p "$BACKUP/daemon.plist" "$PLIST"
       /bin/launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || true
     fi
