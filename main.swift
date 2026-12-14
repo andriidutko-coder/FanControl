@@ -1893,13 +1893,23 @@ func runDaemon() -> Never {
     func setAuto(_ index: Int) -> Bool {
         let modeKey = "F\(index)Md"
         if smc.read(modeKey) != nil {
-            return smc.write(modeKey, 0) && waitForSMCValue(modeKey, expected: 0)
+            guard smc.write(modeKey, 0) else {
+                helperLog("AUTO MODE WRITE FAILED fan=\(index): \(smc.lastWriteDiagnostic)")
+                return false
+            }
+            return waitForSMCValue(modeKey, expected: 0)
         }
         guard let state = smc.read("FS! "), state.isFinite,
-              state >= 0, state <= 255, state.rounded() == state else { return false }
+              state >= 0, state <= 255, state.rounded() == state else {
+            helperLog("AUTO MODE FAILED fan=\(index): neither mode key nor valid FS! key is readable")
+            return false
+        }
         let newState = Int(state) & ~(1 << index)
-        return smc.write("FS! ", Double(newState))
-            && waitForSMCValue("FS! ", expected: Double(newState))
+        guard smc.write("FS! ", Double(newState)) else {
+            helperLog("AUTO FS! WRITE FAILED fan=\(index): \(smc.lastWriteDiagnostic)")
+            return false
+        }
+        return waitForSMCValue("FS! ", expected: Double(newState))
     }
 
     func setManual(_ index: Int, rpm: Double) -> Bool {
