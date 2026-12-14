@@ -1783,6 +1783,33 @@ func runDaemon() -> Never {
         return true
     }
 
+    func readCommand() -> Command? {
+        // The support directory is user-writable. Do not follow a command-file
+        // symlink or let an unexpectedly large file consume root-helper memory.
+        let descriptor = Darwin.open(commandPath, O_RDONLY | O_NOFOLLOW)
+        guard descriptor >= 0 else { return nil }
+        defer { Darwin.close(descriptor) }
+
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0,
+              (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              metadata.st_size > 0, metadata.st_size <= 4096 else { return nil }
+
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while data.count < Int(metadata.st_size) {
+            let remaining = Int(metadata.st_size) - data.count
+            let amount = buffer.withUnsafeMutableBytes { bytes in
+                Darwin.read(descriptor, bytes.baseAddress, min(bytes.count, remaining))
+            }
+            if amount < 0, errno == EINTR { continue }
+            guard amount > 0 else { return nil }
+            data.append(contentsOf: buffer.prefix(amount))
+        }
+        guard data.count == Int(metadata.st_size) else { return nil }
+        return try? JSONDecoder().decode(Command.self, from: data)
+    }
+
     func set(_ rpm: [Double], fanIndices: [Int]) -> Bool {
         guard !fanIndices.isEmpty else { return false }
         var allSucceeded = true
@@ -1832,8 +1859,7 @@ func runDaemon() -> Never {
         let cpuReadings = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
             .compactMap { smc.read($0) }
 
-        guard let data = FileManager.default.contents(atPath: commandPath),
-              let command = try? JSONDecoder().decode(Command.self, from: data),
+        guard let command = readCommand(),
               let acceptedRPM = FanControlCore.acceptedCommandRPM(
                 command,
                 now: Date().timeIntervalSince1970,
