@@ -1746,9 +1746,10 @@ func runDaemon() -> Never {
             exit(78)
         }
         #endif
+        // Keep every readable CPU value. Filtering out an extreme or non-finite
+        // reading here could hide a thermal fault if another sensor remains valid.
         let cpuReadings = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
             .compactMap { smc.read($0) }
-            .filter { $0.isFinite && $0 > 5 && $0 < 120 }
         guard let data = FileManager.default.contents(atPath: commandPath),
               let command = try? JSONDecoder().decode(Command.self, from: data),
               let acceptedRPM = FanControlCore.acceptedCommandRPM(
