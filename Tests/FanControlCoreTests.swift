@@ -121,6 +121,17 @@ struct FanControlCoreTests {
                "invalid temperature disables forced override")
         expect(!FanControlCore.thermalSafetyOverrideActive(temperature: 125, currentlyActive: true),
                "out-of-range temperature disables forced override")
+
+        expect(!FanControlCore.gpuThermalSafetyOverrideActive(temperature: 84.9, currentlyActive: false),
+               "GPU override stays off below 85C")
+        expect(FanControlCore.gpuThermalSafetyOverrideActive(temperature: 85, currentlyActive: false),
+               "GPU override engages at 85C")
+        expect(FanControlCore.gpuThermalSafetyOverrideActive(temperature: 82, currentlyActive: true),
+               "GPU override remains active inside hysteresis band")
+        expect(!FanControlCore.gpuThermalSafetyOverrideActive(temperature: 78, currentlyActive: true),
+               "GPU override releases at 78C")
+        expect(!FanControlCore.gpuThermalSafetyOverrideActive(temperature: .nan, currentlyActive: true),
+               "invalid GPU temperature disables forced override")
     }
 
     static func testPowermetricsParser() {
