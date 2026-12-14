@@ -1786,7 +1786,7 @@ func runDaemon() -> Never {
     func readCommand() -> Command? {
         // The support directory is user-writable. Do not follow a command-file
         // symlink or let an unexpectedly large file consume root-helper memory.
-        let descriptor = Darwin.open(commandPath, O_RDONLY | O_NOFOLLOW)
+        let descriptor = Darwin.open(commandPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard descriptor >= 0 else { return nil }
         defer { Darwin.close(descriptor) }
 
@@ -1806,7 +1806,10 @@ func runDaemon() -> Never {
             guard amount > 0 else { return nil }
             data.append(contentsOf: buffer.prefix(amount))
         }
-        guard data.count == Int(metadata.st_size) else { return nil }
+        var finalMetadata = stat()
+        guard data.count == Int(metadata.st_size),
+              fstat(descriptor, &finalMetadata) == 0,
+              finalMetadata.st_size == metadata.st_size else { return nil }
         return try? JSONDecoder().decode(Command.self, from: data)
     }
 
