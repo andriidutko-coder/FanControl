@@ -110,3 +110,23 @@ struct Command: Codable {
     let time: Double
     let rpm: [Double]
 }
+
+
+extension FanControlCore {
+    // Accept only a fresh command from the present or past, with trustworthy CPU
+    // telemetry and a complete, bounded RPM vector. nil always means Auto.
+    static func acceptedCommandRPM(_ command: Command, now: Double, fanCount: Int,
+                                   cpuReadings: [Double]) -> [Double]? {
+        guard now.isFinite, command.time.isFinite,
+              fanCount > 0,
+              command.time <= now,
+              now - command.time < 10,
+              !cpuReadings.isEmpty,
+              cpuReadings.allSatisfy({ $0.isFinite && $0 > 5 && $0 < 95 }),
+              command.rpm.count == fanCount,
+              command.rpm.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 20000 }) else {
+            return nil
+        }
+        return command.rpm
+    }
+}
