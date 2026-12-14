@@ -129,11 +129,59 @@ struct FanControlCoreTests {
         expect(fanOnly?.fanRPM == [0], "keep valid zero RPM and reject excessive RPM")
     }
 
+
+    static func testDaemonCommandValidation() {
+        let command = Command(time: 100, rpm: [1800, 2200])
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: [55, 61]) == [1800, 2200],
+               "accept fresh command with valid CPU telemetry")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 100, fanCount: 2,
+                                                  cpuReadings: [55]) == [1800, 2200],
+               "accept command timestamped at current time")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 100.1, fanCount: 2,
+                                                  cpuReadings: [55]) == [1800, 2200],
+               "accept command from the immediate past")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 99, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject future-dated command")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 110, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject command at the ten-second age boundary")
+        expect(FanControlCore.acceptedCommandRPM(command, now: .nan, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject invalid current time")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 1,
+                                                  cpuReadings: [55]) == nil,
+               "reject mismatched fan count")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: []) == nil,
+               "reject missing CPU telemetry")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: [55, 95]) == nil,
+               "reject CPU telemetry at thermal safety threshold")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: [55, .nan]) == nil,
+               "reject invalid CPU telemetry")
+        let badRPM = Command(time: 100, rpm: [1800, .infinity])
+        expect(FanControlCore.acceptedCommandRPM(badRPM, now: 105, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject non-finite RPM")
+        let negativeRPM = Command(time: 100, rpm: [1800, -1])
+        expect(FanControlCore.acceptedCommandRPM(negativeRPM, now: 105, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject negative RPM")
+        let excessiveRPM = Command(time: 100, rpm: [1800, 20001])
+        expect(FanControlCore.acceptedCommandRPM(excessiveRPM, now: 105, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject excessive RPM")
+    }
+
     static func main() {
         testSettingsNormalization()
         testCurveInterpolation()
         testTargetRPM()
         testPowermetricsParser()
+        testDaemonCommandValidation()
         print("FanControlCore: \(checks) checks passed")
     }
 }
