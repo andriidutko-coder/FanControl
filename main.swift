@@ -1311,9 +1311,9 @@ func makeIcons(_ dir: String) {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
             let tile = NSBezierPath(roundedRect: NSRect(x: side * 0.08, y: side * 0.08, width: side * 0.84, height: side * 0.84), xRadius: side * 0.19, yRadius: side * 0.19)
-            NSGradient(starting: NSColor(red: 0.07, green: 0.09, blue: 0.13, alpha: 1), ending: NSColor(red: 0.2, green: 0.27, blue: 0.36, alpha: 1))!.draw(in: tile, angle: 90)
+            NSGradient(starting: NSColor(red: 0.045, green: 0.065, blue: 0.12, alpha: 1), ending: NSColor(red: 0.10, green: 0.075, blue: 0.18, alpha: 1))!.draw(in: tile, angle: 90)
             let c = NSPoint(x: side / 2, y: side / 2)
-            NSColor(red: 0.45, green: 0.76, blue: 0.95, alpha: 1).setFill()
+            NSColor(red: 0.28, green: 0.78, blue: 1.0, alpha: 1).setFill()
             for i in 0..<5 {
                 let a = CGFloat(i) * 72
                 let p = NSBezierPath()
