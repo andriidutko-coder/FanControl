@@ -34,6 +34,11 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Run fan control core tests
+        run: |
+          swiftc -O FanControlCore.swift Tests/FanControlCoreTests.swift -o /tmp/fancontrol-core-tests
+          /tmp/fancontrol-core-tests
+
       - name: Build Intel app package
         run: bash build.sh --package
 
