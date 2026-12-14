@@ -661,7 +661,7 @@ private enum FanControlPage: String, CaseIterable, Identifiable {
         case .overview: return "Стан системи в реальному часі"
         case .cooling: return "Швидкість і профілі охолодження"
         case .sensors: return "Температури, які читає AppleSMC"
-        case .diagnostics: return "Перевірка та звіт про роботу"
+        case .diagnostics: return "Перевірка датчиків і системи"
         case .settings: return "Поведінка FanControl і macOS"
         }
     }
@@ -732,7 +732,7 @@ struct ContentView: View {
                 .frame(width: 42, height: 42)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("FanControl").font(.headline)
-                    Text("Intel Mac · v\\(appVersion)").font(.caption).foregroundStyle(.secondary)
+                    Text("Intel Mac · v\(appVersion)").font(.caption).foregroundStyle(.secondary)
                 }
             }
             VStack(spacing: 7) {
