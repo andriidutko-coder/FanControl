@@ -86,6 +86,24 @@ final class SMC {
         return call(&i) != nil
     }
 
+    func fanCount() -> Int {
+        let reported = read("FNum")
+        var detected = 0
+        for i in 0..<8 {
+            guard let minimum = read("F\(i)Mn"),
+                  let maximum = read("F\(i)Mx"),
+                  minimum.isFinite, maximum.isFinite,
+                  minimum >= 0, maximum >= minimum,
+                  read("F\(i)Md") != nil || read("FS! ") != nil else { break }
+            detected += 1
+        }
+        return FanControlCore.resolvedFanCount(
+            reportedCount: reported,
+            detectedContiguousCount: detected,
+            maximumFans: 8
+        )
+    }
+
 }
 
 // MARK: - Модель
@@ -319,8 +337,7 @@ final class Model: ObservableObject {
 
     init(_ smc: SMC) {
         self.smc = smc
-        let countValue = smc.read("FNum") ?? 0
-        let count = countValue.isFinite && countValue >= 0 && countValue <= 8 ? Int(countValue) : 0
+        let count = smc.fanCount()
         fans = (0..<count).map { index in
             let minimum = smc.read("F\(index)Mn")
             let maximum = smc.read("F\(index)Mx")
@@ -1709,22 +1726,7 @@ func runDaemon() -> Never {
     // Trust FNum only when it is a sane positive integer. Otherwise probe the
     // contiguous fan-key prefix instead of silently treating the machine as fanless.
     func currentFanIndices() -> [Int] {
-        let reported = smc.read("FNum")
-        var detected = 0
-        for i in 0..<8 {
-            guard let minimum = smc.read("F\(i)Mn"),
-                  let maximum = smc.read("F\(i)Mx"),
-                  minimum.isFinite, maximum.isFinite,
-                  minimum >= 0, maximum >= minimum,
-                  smc.read("F\(i)Md") != nil || smc.read("FS! ") != nil else { break }
-            detected += 1
-        }
-        let count = FanControlCore.resolvedFanCount(
-            reportedCount: reported,
-            detectedContiguousCount: detected,
-            maximumFans: 8
-        )
-        return Array(0..<count)
+        return Array(0..<smc.fanCount())
     }
 
     func setAuto(_ index: Int) -> Bool {
