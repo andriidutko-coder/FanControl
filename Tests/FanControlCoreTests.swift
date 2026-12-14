@@ -106,6 +106,34 @@ struct FanControlCoreTests {
                "unknown mode fails safe")
     }
 
+    static func testThermalSafetyOverride() {
+        expect(!FanControlCore.thermalSafetyOverrideActive(temperature: 84.9, currentlyActive: false),
+               "thermal override stays off below engagement threshold")
+        expect(FanControlCore.thermalSafetyOverrideActive(temperature: 85, currentlyActive: false),
+               "thermal override engages at 85C")
+        expect(FanControlCore.thermalSafetyOverrideActive(temperature: 82, currentlyActive: true),
+               "thermal override remains active inside hysteresis band")
+        expect(!FanControlCore.thermalSafetyOverrideActive(temperature: 78, currentlyActive: true),
+               "thermal override releases at 78C")
+        expect(FanControlCore.thermalSafetyOverrideActive(temperature: 100, currentlyActive: false),
+               "thermal override engages at 100C")
+        expect(!FanControlCore.thermalSafetyOverrideActive(temperature: .nan, currentlyActive: true),
+               "invalid temperature disables forced override")
+        expect(!FanControlCore.thermalSafetyOverrideActive(temperature: 125, currentlyActive: true),
+               "out-of-range temperature disables forced override")
+
+        expect(!FanControlCore.gpuThermalSafetyOverrideActive(temperature: 84.9, currentlyActive: false),
+               "GPU override stays off below 85C")
+        expect(FanControlCore.gpuThermalSafetyOverrideActive(temperature: 85, currentlyActive: false),
+               "GPU override engages at 85C")
+        expect(FanControlCore.gpuThermalSafetyOverrideActive(temperature: 82, currentlyActive: true),
+               "GPU override remains active inside hysteresis band")
+        expect(!FanControlCore.gpuThermalSafetyOverrideActive(temperature: 78, currentlyActive: true),
+               "GPU override releases at 78C")
+        expect(!FanControlCore.gpuThermalSafetyOverrideActive(temperature: .nan, currentlyActive: true),
+               "invalid GPU temperature disables forced override")
+    }
+
     static func testPowermetricsParser() {
         let systemSample = """
         **** SMC sensors ****
@@ -129,11 +157,94 @@ struct FanControlCoreTests {
         expect(fanOnly?.fanRPM == [0], "keep valid zero RPM and reject excessive RPM")
     }
 
+
+    static func testDaemonCommandValidation() {
+        let command = Command(time: 100, rpm: [1800, 2200])
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: [55, 61]) == [1800, 2200],
+               "accept fresh command with valid CPU telemetry")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 100, fanCount: 2,
+                                                  cpuReadings: [55]) == [1800, 2200],
+               "accept command timestamped at current time")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 100.1, fanCount: 2,
+                                                  cpuReadings: [55]) == [1800, 2200],
+               "accept command from the immediate past")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 99, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject future-dated command")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 110, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject command at the ten-second age boundary")
+        expect(FanControlCore.acceptedCommandRPM(command, now: .nan, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject invalid current time")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 1,
+                                                  cpuReadings: [55]) == nil,
+               "reject mismatched fan count")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: []) == nil,
+               "reject missing CPU telemetry")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: [55, 95]) == [1800, 2200],
+               "accept valid high CPU telemetry at thermal threshold")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: [55, 100.5]) == [1800, 2200],
+               "accept valid CPU telemetry above 100C for emergency fan command")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: [55, 130]) == nil,
+               "reject extreme CPU telemetry instead of filtering it out")
+        expect(FanControlCore.acceptedCommandRPM(command, now: 105, fanCount: 2,
+                                                  cpuReadings: [55, .nan]) == nil,
+               "reject invalid CPU telemetry")
+        let badRPM = Command(time: 100, rpm: [1800, .infinity])
+        expect(FanControlCore.acceptedCommandRPM(badRPM, now: 105, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject non-finite RPM")
+        let negativeRPM = Command(time: 100, rpm: [1800, -1])
+        expect(FanControlCore.acceptedCommandRPM(negativeRPM, now: 105, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject negative RPM")
+        let excessiveRPM = Command(time: 100, rpm: [1800, 20001])
+        expect(FanControlCore.acceptedCommandRPM(excessiveRPM, now: 105, fanCount: 2,
+                                                  cpuReadings: [55]) == nil,
+               "reject excessive RPM")
+    }
+
+    static func testFanCountResolution() {
+        expect(FanControlCore.resolvedFanCount(reportedCount: 2, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "trust a valid reported fan count")
+        expect(FanControlCore.resolvedFanCount(reportedCount: nil, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "fall back when FNum is unavailable")
+        expect(FanControlCore.resolvedFanCount(reportedCount: .nan, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "fall back when FNum is NaN")
+        expect(FanControlCore.resolvedFanCount(reportedCount: 0, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "fall back when FNum is zero")
+        expect(FanControlCore.resolvedFanCount(reportedCount: 9, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "fall back when FNum exceeds supported maximum")
+        expect(FanControlCore.resolvedFanCount(reportedCount: 1.5, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "fall back when FNum is fractional")
+        expect(FanControlCore.resolvedFanCount(reportedCount: nil, detectedContiguousCount: 0,
+                                                maximumFans: 8) == 0,
+               "do not invent fans when no contiguous inventory is found")
+        expect(FanControlCore.resolvedFanCount(reportedCount: nil, detectedContiguousCount: 9,
+                                                maximumFans: 8) == 0,
+               "reject invalid detected inventory")
+    }
+
     static func main() {
         testSettingsNormalization()
         testCurveInterpolation()
         testTargetRPM()
+        testThermalSafetyOverride()
         testPowermetricsParser()
+        testDaemonCommandValidation()
+        testFanCountResolution()
         print("FanControlCore: \(checks) checks passed")
     }
 }

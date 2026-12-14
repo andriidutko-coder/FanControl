@@ -32,6 +32,17 @@ enum FanControlCore {
         }
     }
 
+    // Engage before the CPU reaches its critical thermal range; release with hysteresis.
+    static func thermalSafetyOverrideActive(temperature: Double, currentlyActive: Bool) -> Bool {
+        guard temperature.isFinite, temperature > 5, temperature < 125 else { return false }
+        return currentlyActive ? temperature > 78 : temperature >= 85
+    }
+
+    // GPU uses the same conservative 85°C engage / 78°C release hysteresis.
+    static func gpuThermalSafetyOverrideActive(temperature: Double, currentlyActive: Bool) -> Bool {
+        thermalSafetyOverrideActive(temperature: temperature, currentlyActive: currentlyActive)
+    }
+
     static func interpolate(_ temperature: Double, curve: [Double]) -> Double? {
         guard temperature.isFinite,
               curve.count == curveTemperatures.count,
@@ -109,4 +120,40 @@ extension FanControlCore {
 struct Command: Codable {
     let time: Double
     let rpm: [Double]
+}
+
+
+extension FanControlCore {
+    // Accept only a fresh command from the present or past, with trustworthy CPU
+    // telemetry and a complete, bounded RPM vector. nil always means Auto.
+    static func acceptedCommandRPM(_ command: Command, now: Double, fanCount: Int,
+                                   cpuReadings: [Double]) -> [Double]? {
+        guard now.isFinite, command.time.isFinite,
+              fanCount > 0,
+              command.time <= now,
+              now - command.time < 10,
+              !cpuReadings.isEmpty,
+              cpuReadings.allSatisfy({ $0.isFinite && $0 > 5 && $0 < 125 }),
+              command.rpm.count == fanCount,
+              command.rpm.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 20000 }) else {
+            return nil
+        }
+        return command.rpm
+    }
+}
+
+extension FanControlCore {
+    // Use the reported count only when it is an integral, positive, bounded value.
+    // Otherwise fall back to a contiguous inventory discovered from actual SMC fan keys.
+    static func resolvedFanCount(reportedCount: Double?, detectedContiguousCount: Int,
+                                 maximumFans: Int) -> Int {
+        guard maximumFans > 0, maximumFans <= 8 else { return 0 }
+        if let reportedCount, reportedCount.isFinite,
+           reportedCount.rounded() == reportedCount,
+           reportedCount >= 1, reportedCount <= Double(maximumFans) {
+            return Int(reportedCount)
+        }
+        guard (0...maximumFans).contains(detectedContiguousCount) else { return 0 }
+        return detectedContiguousCount
+    }
 }

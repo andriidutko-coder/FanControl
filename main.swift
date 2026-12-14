@@ -27,10 +27,14 @@ final class SMC {
     }
 
     // Структура SMC: 80 байтів
+    private(set) var lastCallDiagnostic = "not called"
+    private(set) var lastWriteDiagnostic = "no write attempted"
+
     private func call(_ input: inout [UInt8]) -> [UInt8]? {
         var output = [UInt8](repeating: 0, count: 80)
         var size = 80
         let r = IOConnectCallStructMethod(conn, 2, &input, 80, &output, &size)
+        lastCallDiagnostic = "IOReturn=\(r) status=\(output[40]) outputSize=\(size)"
         return r == kIOReturnSuccess && output[40] == 0 ? output : nil
     }
     private func put(_ v: UInt32, _ buf: inout [UInt8], _ at: Int) {
@@ -73,17 +77,67 @@ final class SMC {
 
     @discardableResult
     func write(_ key: String, _ value: Double) -> Bool {
-        guard let k = info(key) else { return false }
+        guard value.isFinite else {
+            lastWriteDiagnostic = "\(key): rejected non-finite value \(value)"
+            return false
+        }
+        guard let k = info(key) else {
+            lastWriteDiagnostic = "\(key): key-info read failed (\(lastCallDiagnostic))"
+            return false
+        }
+        guard k.size > 0, k.size <= 32 else {
+            lastWriteDiagnostic = "\(key): invalid key size \(k.size), type=\(k.type)"
+            return false
+        }
         var i = [UInt8](repeating: 0, count: 80)
         put(fourCC(key), &i, 0); put(k.size, &i, 28); i[42] = 6
         switch k.type {
         case "flt ": put(Float(value).bitPattern, &i, 48)
-        case "fpe2": let v = Int(value * 4); i[48] = UInt8(v >> 8 & 255); i[49] = UInt8(v & 255)
-        case "ui8 ": i[48] = UInt8(value)
-        case "ui16": let v = Int(value); i[48] = UInt8(v >> 8 & 255); i[49] = UInt8(v & 255)
-        default: return false
+        case "fpe2":
+            let raw = value * 4
+            guard raw >= 0, raw <= Double(UInt16.max) else {
+                lastWriteDiagnostic = "\(key): fpe2 value out of range \(value)"
+                return false
+            }
+            let v = Int(raw.rounded())
+            i[48] = UInt8(v >> 8 & 255); i[49] = UInt8(v & 255)
+        case "ui8 ":
+            guard value >= 0, value <= Double(UInt8.max), value.rounded() == value else {
+                lastWriteDiagnostic = "\(key): ui8 value out of range \(value)"
+                return false
+            }
+            i[48] = UInt8(value)
+        case "ui16":
+            guard value >= 0, value <= Double(UInt16.max), value.rounded() == value else {
+                lastWriteDiagnostic = "\(key): ui16 value out of range \(value)"
+                return false
+            }
+            let v = Int(value); i[48] = UInt8(v >> 8 & 255); i[49] = UInt8(v & 255)
+        default:
+            lastWriteDiagnostic = "\(key): unsupported SMC type \(k.type), size=\(k.size)"
+            return false
         }
-        return call(&i) != nil
+        let success = call(&i) != nil
+        lastWriteDiagnostic = "\(key): value=\(value) type=\(k.type) size=\(k.size) success=\(success) (\(lastCallDiagnostic))"
+        return success
+    }
+
+    func fanCount() -> Int {
+        let reported = read("FNum")
+        var detected = 0
+        for i in 0..<8 {
+            guard let minimum = read("F\(i)Mn"),
+                  let maximum = read("F\(i)Mx"),
+                  minimum.isFinite, maximum.isFinite,
+                  minimum >= 0, maximum >= minimum,
+                  read("F\(i)Md") != nil || read("FS! ") != nil else { break }
+            detected += 1
+        }
+        return FanControlCore.resolvedFanCount(
+            reportedCount: reported,
+            detectedContiguousCount: detected,
+            maximumFans: 8
+        )
     }
 
 }
@@ -134,6 +188,18 @@ let isTestBuild = false
 let commandPath = supportDir + "/command.json"
 let appLaunchDate = Date()
 #if FANCONTROL_TESTING
+func launchDaemonIsLoaded() -> Bool {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    process.arguments = ["print", "system/\(helperLabel)"]
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    do {
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    } catch { return false }
+}
 func productionHelperIsLoaded() -> Bool {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -171,16 +237,136 @@ final class Model: ObservableObject {
     var sleeping = false
     private var last: [Int: Double] = [:]
     private var hotTicks = 0
+    @Published private(set) var cpuThermalSafetyActive = false
+    @Published private(set) var gpuThermalSafetyActive = false
+    var thermalSafetyActive: Bool { cpuThermalSafetyActive || gpuThermalSafetyActive }
     private var lastAlert = Date.distantPast
     private var onBattery: Bool?
     private var diagnosticEvents: [String] = []
     private var lastRefreshAt = Date.distantPast
+    @Published private(set) var isRecordingDiagnosticSession = false
+    @Published private(set) var diagnosticSessionSampleCount = 0
+    private var diagnosticSessionTimer: Timer?
+    private var diagnosticSessionStartedAt: Date?
+    private var diagnosticSessionEndedAt: Date?
+    private var diagnosticSessionSamples: [[String: Any]] = []
+    private var diagnosticSessionEvents: [String] = []
+    private let diagnosticSessionMaximumSamples = 900
 
     private func recordDiagnosticEvent(_ message: String) {
         let timestamp = ISO8601DateFormatter().string(from: Date())
-        diagnosticEvents.append("\(timestamp) \(message)")
+        let event = "\(timestamp) \(message)"
+        diagnosticEvents.append(event)
         if diagnosticEvents.count > 200 {
             diagnosticEvents.removeFirst(diagnosticEvents.count - 200)
+        }
+        if isRecordingDiagnosticSession {
+            diagnosticSessionEvents.append(event)
+        }
+    }
+
+    func startDiagnosticSession() {
+        guard !isRecordingDiagnosticSession else { return }
+        diagnosticSessionSamples.removeAll(keepingCapacity: true)
+        diagnosticSessionEvents.removeAll(keepingCapacity: true)
+        diagnosticSessionSampleCount = 0
+        diagnosticSessionStartedAt = Date()
+        diagnosticSessionEndedAt = nil
+        isRecordingDiagnosticSession = true
+        recordDiagnosticEvent("Початок запису діагностичної сесії")
+        captureDiagnosticSessionSample()
+        diagnosticSessionTimer?.invalidate()
+        diagnosticSessionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.captureDiagnosticSessionSample()
+        }
+    }
+
+    func stopDiagnosticSession() {
+        guard isRecordingDiagnosticSession else { return }
+        diagnosticSessionTimer?.invalidate()
+        diagnosticSessionTimer = nil
+        if diagnosticSessionSamples.count < diagnosticSessionMaximumSamples {
+            captureDiagnosticSessionSample()
+        }
+        diagnosticSessionEndedAt = Date()
+        recordDiagnosticEvent("Завершення запису діагностичної сесії")
+        isRecordingDiagnosticSession = false
+    }
+
+    private func captureDiagnosticSessionSample() {
+        guard isRecordingDiagnosticSession else { return }
+        if diagnosticSessionSamples.count >= diagnosticSessionMaximumSamples {
+            recordDiagnosticEvent("Досягнуто ліміт запису 15 хвилин")
+            stopDiagnosticSession()
+            return
+        }
+
+        let timestamp = Date()
+        let sensorKeys = sensors.map { $0.0 }.filter { $0 != "CPU" }
+        var temperatureValues: [String: Any] = [:]
+        for key in sensorKeys {
+            if let value = smc.read(key), value.isFinite {
+                temperatureValues[key] = value
+            } else {
+                temperatureValues[key] = NSNull()
+            }
+        }
+        let cpuValues = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"].compactMap { smc.read($0) }
+            .filter { $0.isFinite && $0 > 5 && $0 < 125 }
+        temperatureValues["CPU"] = (cpuValues.max() as Any?) ?? NSNull()
+        let gpuValues = ["TG0P", "TG0D", "TGDD"].compactMap { key -> Double? in
+            guard let value = temperatureValues[key] as? Double,
+                  value.isFinite, value > 5, value < 125 else { return nil }
+            return value
+        }
+        temperatureValues["GPU"] = (gpuValues.max() as Any?) ?? NSNull()
+
+        let fanValues: [[String: Any]] = fans.map { fan in
+            func value(_ suffix: String) -> Any {
+                guard let result = smc.read("F\(fan.id)\(suffix)"), result.isFinite else { return NSNull() }
+                return result
+            }
+            return [
+                "index": fan.id,
+                "actualRPM": value("Ac"),
+                "minimumRPM": value("Mn"),
+                "maximumRPM": value("Mx"),
+                "targetRPM": value("Tg"),
+                "hardwareMode": value("Md"),
+                "guiTargetRPM": fan.target.isFinite ? (fan.target as Any) : NSNull(),
+                "actualValid": fan.actualValid,
+                "limitsValid": fan.limitsValid
+            ]
+        }
+        let settingValues: [[String: Any]] = settings.enumerated().map { index, setting in
+            [
+                "fanIndex": index,
+                "mode": setting.mode,
+                "modeName": setting.mode == 0 ? "auto" : setting.mode == 1 ? "manual" : "curve",
+                "manualRPM": setting.mode == 1 && setting.rpm.isFinite ? (setting.rpm as Any) : NSNull(),
+                "sensor": setting.sensor,
+                "curvePercent": setting.curve
+            ]
+        }
+        let commandData = FileManager.default.contents(atPath: commandPath)
+        let command = commandData.flatMap { try? JSONDecoder().decode(Command.self, from: $0) }
+        diagnosticSessionSamples.append([
+            "timestamp": ISO8601DateFormatter().string(from: timestamp),
+            "unixTime": timestamp.timeIntervalSince1970,
+            "cpuMaxCelsius": temperatureValues["CPU"] ?? NSNull(),
+            "temperaturesCelsius": temperatureValues,
+            "fans": fanValues,
+            "settings": settingValues,
+            "cpuThermalSafetyActive": cpuThermalSafetyActive,
+            "gpuThermalSafetyActive": gpuThermalSafetyActive,
+            "thermalSafetyActive": thermalSafetyActive,
+            "command": command.map { ["timestamp": $0.time, "ageSeconds": timestamp.timeIntervalSince1970 - $0.time, "requestedRPM": $0.rpm] as [String: Any] } as Any? ?? NSNull()
+        ])
+        diagnosticSessionSampleCount = diagnosticSessionSamples.count
+
+        if diagnosticSessionSamples.count >= diagnosticSessionMaximumSamples {
+            recordDiagnosticEvent("Досягнуто ліміт запису 15 хвилин")
+            stopDiagnosticSession()
         }
     }
 
@@ -299,14 +485,38 @@ final class Model: ObservableObject {
             "independentPowermetricsNotAutomaticallyCollected": true
         ]
 
+        let sessionReport: Any
+        if let startedAt = diagnosticSessionStartedAt {
+            let helperLogPath = isTestBuild
+                ? "/Library/Logs/FanControl-Test-Helper.log"
+                : "/Library/Logs/FanControl-Helper.log"
+            let helperLogTail = ((try? String(contentsOfFile: helperLogPath, encoding: .utf8)) ?? "")
+                .split(separator: "\n").suffix(500).map(String.init)
+            sessionReport = [
+                "recording": isRecordingDiagnosticSession,
+                "startedAt": ISO8601DateFormatter().string(from: startedAt),
+                "endedAt": diagnosticSessionEndedAt.map { ISO8601DateFormatter().string(from: $0) } as Any? ?? NSNull(),
+                "durationSeconds": max(0, (diagnosticSessionEndedAt ?? Date()).timeIntervalSince(startedAt)),
+                "sampleIntervalSeconds": 1,
+                "sampleCount": diagnosticSessionSamples.count,
+                "maximumSamples": diagnosticSessionMaximumSamples,
+                "events": diagnosticSessionEvents,
+                "helperLogTail": helperLogTail,
+                "samples": diagnosticSessionSamples
+            ] as [String: Any]
+        } else {
+            sessionReport = NSNull()
+        }
+
         let report: [String: Any] = [
-            "schemaVersion": 2,
+            "schemaVersion": 3,
             "generatedAt": ISO8601DateFormatter().string(from: Date()),
             "app": appReport,
             "system": systemReport,
             "telemetry": telemetryReport,
             "control": controlReport,
             "diagnosticEvents": diagnosticEvents,
+            "diagnosticSession": sessionReport,
             "privacy": privacyReport
         ]
 
@@ -319,8 +529,7 @@ final class Model: ObservableObject {
 
     init(_ smc: SMC) {
         self.smc = smc
-        let countValue = smc.read("FNum") ?? 0
-        let count = countValue.isFinite && countValue >= 0 && countValue <= 8 ? Int(countValue) : 0
+        let count = smc.fanCount()
         fans = (0..<count).map { index in
             let minimum = smc.read("F\(index)Mn")
             let maximum = smc.read("F\(index)Mx")
@@ -475,26 +684,77 @@ final class Model: ObservableObject {
         recordDiagnosticEvent("Незалежну перевірку powermetrics завершено")
     }
 
-    var cpuMax: Double { temps.filter { $0.key.hasPrefix("TC") && $0.value < 120 }.values.max() ?? 0 }
+    var cpuMax: Double { temps.filter { $0.key.hasPrefix("TC") && $0.value > 5 && $0.value < 125 }.values.max() ?? 0 }
+    var gpuMax: Double {
+        ["TG0P", "TG0D", "TGDD"].compactMap { key in
+            guard let value = temps[key], value.isFinite, value > 5, value < 125 else { return nil }
+            return value
+        }.max() ?? 0
+    }
 
     func apply(ramp: Bool = false) {
         guard settings.count == fans.count, !sleeping else { return }
 
-        // Without a trustworthy CPU temperature, never keep a forced fan speed.
-        guard cpuMax > 5, cpuMax < 120 else {
-            let safe = fans.map { _ in 0.0 }
+        // CPU and GPU protection are evaluated independently. A missing reading
+        // for one chip must never disable protection for the other.
+        let cpuTelemetryValid = cpuMax > 5 && cpuMax < 125
+        let gpuTelemetryValid = gpuMax > 5 && gpuMax < 125
+
+        let wasCPUActive = cpuThermalSafetyActive
+        if cpuTelemetryValid {
+            cpuThermalSafetyActive = FanControlCore.thermalSafetyOverrideActive(
+                temperature: cpuMax,
+                currentlyActive: cpuThermalSafetyActive
+            )
+        } else {
+            cpuThermalSafetyActive = false
+        }
+        if cpuThermalSafetyActive != wasCPUActive {
+            recordDiagnosticEvent(cpuThermalSafetyActive
+                ? "ТЕПЛОВИЙ ЗАХИСТ: CPU >= 85°C, встановлено максимальні оберти"
+                : "ТЕПЛОВИЙ ЗАХИСТ: CPU <= 78°C або втрачено датчик, повернення до вибраного режиму")
+        }
+
+        let wasGPUActive = gpuThermalSafetyActive
+        if gpuTelemetryValid {
+            gpuThermalSafetyActive = FanControlCore.gpuThermalSafetyOverrideActive(
+                temperature: gpuMax,
+                currentlyActive: gpuThermalSafetyActive
+            )
+        } else {
+            gpuThermalSafetyActive = false
+        }
+        if gpuThermalSafetyActive != wasGPUActive {
+            recordDiagnosticEvent(gpuThermalSafetyActive
+                ? "ТЕПЛОВИЙ ЗАХИСТ: GPU >= 85°C, встановлено максимальні оберти"
+                : "ТЕПЛОВИЙ ЗАХИСТ: GPU <= 78°C або втрачено датчик, повернення до вибраного режиму")
+        }
+
+        guard cpuTelemetryValid || gpuTelemetryValid else {
             for i in fans.indices { fans[i].target = 0 }
-            send(safe)
+            send(fans.map { _ in 0.0 })
             return
         }
 
         var out: [Double] = []
         for fan in fans {
-            let setting = settings[fan.id]
-            guard fan.limitsValid, fan.actualValid else {
+            guard fan.limitsValid else {
                 out.append(0)
                 continue
             }
+            // The emergency path needs valid fan limits, not a valid current RPM reading.
+            // It bypasses the normal ramp limiter and overrides Auto, Curve and Manual.
+            if thermalSafetyActive {
+                last[fan.id] = fan.max
+                out.append(fan.max)
+                continue
+            }
+            guard fan.actualValid else {
+                out.append(0)
+                continue
+            }
+
+            let setting = settings[fan.id]
             guard var target = FanControlCore.targetRPM(
                 setting: setting,
                 minimum: fan.min,
@@ -514,7 +774,7 @@ final class Model: ObservableObject {
                     target = last[fan.id] ?? fan.actual
                 }
             }
-            out.append(cpuMax >= 95 ? 0 : Swift.min(Swift.max(target, fan.min), fan.max))
+            out.append(Swift.min(Swift.max(target, fan.min), fan.max))
         }
         for i in fans.indices { fans[i].target = out[i] }
         send(out)
@@ -522,7 +782,10 @@ final class Model: ObservableObject {
     private func send(_ rpm: [Double]) {
         #if FANCONTROL_TESTING
         // The test GUI has its own command file and helper. Never compete with production v1.3.
-        guard FileManager.default.fileExists(atPath: helperPath) else { return }
+        guard FileManager.default.fileExists(atPath: helperPath) else {
+            message = "Тестовий Helper не встановлений. Перезапусти FanControl-Test.app, щоб встановити його з підтвердженням адміністратора."
+            return
+        }
         guard !productionHelperIsLoaded() else {
             message = "Тестове керування заблоковане: системний helper стабільної версії ще завантажений."
             return
@@ -720,7 +983,7 @@ func setLogin(_ on: Bool) -> String? {
     }
 }
 
-let sourceVersion = "1.4"
+let sourceVersion = "1.5"
 let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? sourceVersion
 
 private struct GitHubRelease: Decodable {
@@ -1003,10 +1266,43 @@ struct DiagnosticReportCard: View {
                     status = "Введи новий Fine-grained token. Старий буде замінено після збереження."
                 }
             }
+            HStack(spacing: 10) {
+                Button {
+                    m.startDiagnosticSession()
+                    status = "Запис розпочато. Зміни режим, навантаження та дочекайся охолодження."
+                } label: {
+                    Label("Почати запис", systemImage: "record.circle")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(rose)
+                .disabled(m.isRecordingDiagnosticSession)
+
+                Button {
+                    m.stopDiagnosticSession()
+                    status = "Запис завершено. Тепер можна сформувати й надіслати звіт."
+                } label: {
+                    Label("Зупинити", systemImage: "stop.circle")
+                }
+                .buttonStyle(.bordered)
+                .disabled(!m.isRecordingDiagnosticSession)
+            }
+            HStack(spacing: 8) {
+                Circle().fill(m.isRecordingDiagnosticSession ? rose : mint).frame(width: 8, height: 8)
+                Text(m.isRecordingDiagnosticSession
+                     ? "Йде запис · \(m.diagnosticSessionSampleCount) вимірювань"
+                     : (m.diagnosticSessionSampleCount > 0
+                        ? "Запис збережено · \(m.diagnosticSessionSampleCount) вимірювань"
+                        : "Запис не розпочато"))
+                    .font(.caption).foregroundColor(.secondary).monospacedDigit()
+            }
             Button(uploading ? "Надсилаю звіт…" : "Створити звіт і відправити на GitHub") {
                 uploadReport()
             }
-            .disabled(uploading || !tokenSaved)
+            .disabled(uploading || !tokenSaved || m.isRecordingDiagnosticSession)
+            if m.isRecordingDiagnosticSession {
+                Text("Зупини запис перед надсиланням. Максимальна тривалість 15 хвилин, інтервал приблизно 1 секунда.")
+                    .font(.caption2).foregroundColor(.orange)
+            }
             if uploading { ProgressView().controlSize(.small) }
             if !status.isEmpty {
                 Text(status).font(.caption).textSelection(.enabled)
@@ -1023,7 +1319,7 @@ struct DiagnosticReportCard: View {
     }
 
     private func uploadReport() {
-        guard !uploading else { return }
+        guard !uploading, !m.isRecordingDiagnosticSession else { return }
         do {
             let report = try m.makeDiagnosticReportData()
             uploading = true
@@ -1544,9 +1840,9 @@ struct ContentView: View {
                 }
                 Spacer(minLength: 8)
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text(setting.wrappedValue.mode == 0 ? "АВТО" : setting.wrappedValue.mode == 1 ? "РУЧНИЙ" : "КРИВА")
+                    Text(m.cpuThermalSafetyActive && m.gpuThermalSafetyActive ? "ЗАХИСТ CPU + GPU" : m.gpuThermalSafetyActive ? "ЗАХИСТ GPU" : m.cpuThermalSafetyActive ? "ЗАХИСТ CPU" : setting.wrappedValue.mode == 0 ? "АВТО" : setting.wrappedValue.mode == 1 ? "РУЧНИЙ" : "КРИВА")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(setting.wrappedValue.mode == 0 ? .secondary : air)
+                        .foregroundStyle(m.thermalSafetyActive ? rose : (setting.wrappedValue.mode == 0 ? .secondary : air))
                     Text("Мін. \(Int(fan.min))").font(.caption2).foregroundStyle(.tertiary)
                     Text("Макс. \(Int(fan.max))").font(.caption2).foregroundStyle(.tertiary)
                 }
@@ -1660,6 +1956,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
         tick()
         show()
+        #if FANCONTROL_TESTING
+        installTestHelperIfNeeded()
+        #endif
     }
 
     func tick() {
@@ -1693,6 +1992,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    #if FANCONTROL_TESTING
+    private func installTestHelperIfNeeded() {
+        guard let executable = Bundle.main.executableURL else {
+            model.message = "Не знайдено виконуваний файл тестової програми."
+            return
+        }
+
+        // The test app can be updated while the privileged helper remains installed.
+        // Compare the actual executable bytes so a stale root helper is never reused.
+        func sha256(at url: URL) -> String? {
+            guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return nil }
+            return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        let bundledHash = sha256(at: executable)
+        let installedHash = sha256(at: URL(fileURLWithPath: helperPath))
+        let plistExists = FileManager.default.fileExists(atPath: daemonPlistPath)
+        let helperLoaded = launchDaemonIsLoaded()
+        guard bundledHash == nil || bundledHash != installedHash || !plistExists || !helperLoaded else {
+            model.message = "Тестовий Helper актуальний."
+            return
+        }
+
+        if productionHelperIsLoaded() {
+            let alert = NSAlert()
+            alert.messageText = "Тимчасово призупинити стабільний Helper?"
+            alert.informativeText = "Для тесту потрібен лише один системний процес керування вентиляторами. Після підтвердження macOS тестова збірка тимчасово зупинить Helper стабільної версії та запустить ізольований тестовий Helper. Файли стабільної версії залишаться на місці."
+            alert.addButton(withTitle: "Продовжити тест")
+            alert.addButton(withTitle: "Скасувати")
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                model.message = "Тестове керування не встановлено. Стабільний Helper залишився без змін."
+                return
+            }
+        }
+        guard let installer = Bundle.main.url(forResource: "install-helper", withExtension: "sh") else {
+            model.message = "Не знайдено інсталятор тестового Helper у пакеті програми."
+            return
+        }
+
+        model.message = "Встановлюю системний Helper. Підтверди запит macOS паролем адміністратора."
+        let script = """
+        on run argv
+            set installerPath to item 1 of argv
+            set helperSource to item 2 of argv
+            set supportPath to item 3 of argv
+            set helperPath to item 4 of argv
+            set plistPath to item 5 of argv
+            set labelName to item 6 of argv
+            set ownerUID to item 7 of argv
+            set ownerGID to item 8 of argv
+            do shell script "/bin/bash " & quoted form of installerPath & " " & quoted form of helperSource & " " & quoted form of supportPath & " " & quoted form of helperPath & " " & quoted form of plistPath & " " & quoted form of labelName & " " & quoted form of ownerUID & " " & quoted form of ownerGID & " 1" with administrator privileges
+        end run
+        """
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = [
+                "-e", script, installer.path, executable.path, supportDir, helperPath,
+                daemonPlistPath, helperLabel, String(getuid()), String(getgid())
+            ]
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = output
+            do {
+                try process.run()
+                process.waitUntilExit()
+                let detail = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if process.terminationStatus == 0,
+                       FileManager.default.fileExists(atPath: helperPath) {
+                        self.model.message = "Тестовий Helper встановлено й запущено. Стабільний Helper тимчасово призупинено. Тепер можна перевіряти ручне керування."
+                        self.model.apply()
+                    } else {
+                        self.model.message = detail.isEmpty
+                            ? "Не вдалося встановити тестовий Helper. Перезапусти програму й повтори встановлення."
+                            : "Помилка встановлення Helper: \(detail.trimmingCharacters(in: .whitespacesAndNewlines))"
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.model.message = "Не вдалося запустити інсталятор Helper: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+    #endif
+
     func applicationWillTerminate(_ n: Notification) { model.restoreAuto() }
 }
 
@@ -1700,66 +2086,216 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 func runDaemon() -> Never {
     #if FANCONTROL_TESTING
     guard !productionHelperIsLoaded() else {
-        fputs("FanControl Test: production helper is loaded; refusing to control fans.\\n", stderr)
+        fputs("FanControl Test: production helper is loaded; refusing to control fans.\n", stderr)
         exit(78)
     }
     #endif
     guard let smc = SMC() else { exit(1) }
-    let fanCountValue = smc.read("FNum") ?? 0
-    let count = fanCountValue.isFinite && fanCountValue >= 0 && fanCountValue <= 8 ? Int(fanCountValue) : 0
-    func set(_ rpm: [Double]) {
-        for i in 0..<count {
-            let value = i < rpm.count ? rpm[i] : 0
-            if value.isFinite, value > 0,
-               let minimum = smc.read("F\(i)Mn"),
-               let maximum = smc.read("F\(i)Mx"),
-               let currentRPM = smc.read("F\(i)Ac"),
-               minimum.isFinite, maximum.isFinite, maximum >= minimum,
-               currentRPM.isFinite, currentRPM >= 0, currentRPM <= 20000 {
-                if smc.read("F\(i)Md") != nil {
-                    smc.write("F\(i)Md", 1)
-                } else if let state = smc.read("FS! ") {
-                    smc.write("FS! ", Double(Int(state) | (1 << i)))
+
+    // Trust FNum only when it is a sane positive integer. Otherwise probe the
+    // contiguous fan-key prefix instead of silently treating the machine as fanless.
+    func currentFanIndices() -> [Int] {
+        return Array(0..<smc.fanCount())
+    }
+
+    // SMC writes can become visible to reads asynchronously. Poll briefly
+    // instead of treating an immediate stale read as a rejected write.
+    func helperLog(_ message: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        fputs("[\(stamp)] \(message)\n", stderr)
+    }
+
+    func waitForSMCValue(_ key: String, expected: Double, tolerance: Double = 0.5) -> Bool {
+        for _ in 0..<20 {
+            if let value = smc.read(key), value.isFinite,
+               abs(value - expected) <= tolerance {
+                return true
+            }
+            usleep(50_000)
+        }
+        let observed = smc.read(key).map { String($0) } ?? "unreadable"
+        helperLog("READBACK TIMEOUT key=\(key) expected=\(expected) observed=\(observed)")
+        return false
+    }
+
+    func setAuto(_ index: Int) -> Bool {
+        let modeKey = "F\(index)Md"
+        if smc.read(modeKey) != nil {
+            guard smc.write(modeKey, 0) else {
+                helperLog("AUTO MODE WRITE FAILED fan=\(index): \(smc.lastWriteDiagnostic)")
+                return false
+            }
+            return waitForSMCValue(modeKey, expected: 0)
+        }
+        guard let state = smc.read("FS! "), state.isFinite,
+              state >= 0, state <= 255, state.rounded() == state else {
+            helperLog("AUTO MODE FAILED fan=\(index): neither mode key nor valid FS! key is readable")
+            return false
+        }
+        let newState = Int(state) & ~(1 << index)
+        guard smc.write("FS! ", Double(newState)) else {
+            helperLog("AUTO FS! WRITE FAILED fan=\(index): \(smc.lastWriteDiagnostic)")
+            return false
+        }
+        return waitForSMCValue("FS! ", expected: Double(newState))
+    }
+
+    func setManual(_ index: Int, rpm: Double) -> Bool {
+        let minimumKey = "F\(index)Mn"
+        let maximumKey = "F\(index)Mx"
+        let actualKey = "F\(index)Ac"
+        let targetKey = "F\(index)Tg"
+        guard rpm.isFinite, rpm > 0 else {
+            helperLog("PREFLIGHT FAILED fan=\(index): invalid requested RPM \(rpm)")
+            return false
+        }
+        guard let minimum = smc.read(minimumKey),
+              let maximum = smc.read(maximumKey),
+              let actual = smc.read(actualKey) else {
+            helperLog("PREFLIGHT FAILED fan=\(index): unreadable min/max/actual SMC keys")
+            return false
+        }
+        guard minimum.isFinite, maximum.isFinite, actual.isFinite,
+              minimum >= 0, maximum >= minimum,
+              actual >= 0, actual <= 20000 else {
+            helperLog("PREFLIGHT FAILED fan=\(index): invalid limits min=\(minimum) max=\(maximum) actual=\(actual)")
+            return false
+        }
+
+        let modeKey = "F\(index)Md"
+        if smc.read(modeKey) != nil {
+            guard smc.write(modeKey, 1) else {
+                helperLog("MODE WRITE FAILED fan=\(index): \(smc.lastWriteDiagnostic)")
+                return false
+            }
+            guard waitForSMCValue(modeKey, expected: 1) else {
+                helperLog("MODE READBACK FAILED fan=\(index): \(smc.lastWriteDiagnostic)")
+                return false
+            }
+        } else {
+            guard let state = smc.read("FS! "), state.isFinite,
+                  state >= 0, state <= 255, state.rounded() == state else { return false }
+            let newState = Int(state) | (1 << index)
+            guard smc.write("FS! ", Double(newState)),
+                  waitForSMCValue("FS! ", expected: Double(newState)) else { return false }
+        }
+
+        let target = min(max(rpm, minimum), maximum)
+        guard smc.write(targetKey, target) else {
+            helperLog("TARGET WRITE FAILED fan=\(index) target=\(target): \(smc.lastWriteDiagnostic)")
+            _ = setAuto(index)
+            return false
+        }
+        guard waitForSMCValue(targetKey, expected: target, tolerance: 2) else {
+            helperLog("TARGET READBACK FAILED fan=\(index) target=\(target): \(smc.lastWriteDiagnostic)")
+            _ = setAuto(index)
+            return false
+        }
+        helperLog("MANUAL ACTIVE fan=\(index) target=\(target)")
+        return true
+    }
+
+    func readCommand() -> Command? {
+        // The support directory is user-writable. Do not follow a command-file
+        // symlink or let an unexpectedly large file consume root-helper memory.
+        let descriptor = Darwin.open(commandPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { return nil }
+        defer { Darwin.close(descriptor) }
+
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0,
+              (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              metadata.st_size > 0, metadata.st_size <= 4096 else { return nil }
+
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while data.count < Int(metadata.st_size) {
+            let remaining = Int(metadata.st_size) - data.count
+            let amount = buffer.withUnsafeMutableBytes { bytes in
+                Darwin.read(descriptor, bytes.baseAddress, min(bytes.count, remaining))
+            }
+            if amount < 0, errno == EINTR { continue }
+            guard amount > 0 else { return nil }
+            data.append(contentsOf: buffer.prefix(amount))
+        }
+        var finalMetadata = stat()
+        guard data.count == Int(metadata.st_size),
+              fstat(descriptor, &finalMetadata) == 0,
+              finalMetadata.st_size == metadata.st_size else { return nil }
+        return try? JSONDecoder().decode(Command.self, from: data)
+    }
+
+    func set(_ rpm: [Double], fanIndices: [Int]) -> Bool {
+        guard !fanIndices.isEmpty else { return false }
+        var allSucceeded = true
+        for (position, index) in fanIndices.enumerated() {
+            let value = position < rpm.count ? rpm[position] : 0
+            if value.isFinite, value > 0 {
+                if !setManual(index, rpm: value) {
+                    allSucceeded = false
+                    break
                 }
-                smc.write("F\(i)Tg", min(max(value, minimum), maximum))
-            } else {
-                // Always clear forced mode, even after a daemon restart when local state is unknown.
-                if smc.read("F\(i)Md") != nil {
-                    smc.write("F\(i)Md", 0)
-                } else if let state = smc.read("FS! ") {
-                    smc.write("FS! ", Double(Int(state) & ~(1 << i)))
-                }
+            } else if !setAuto(index) {
+                allSucceeded = false
+                break
             }
         }
+
+        // Fan control is an all-or-Auto operation. Never leave an earlier fan
+        // forced manually if a later fan failed its mode or target read-back.
+        if !allSucceeded {
+            for index in fanIndices {
+                _ = setAuto(index)
+            }
+        }
+        return allSucceeded
     }
+
     signal(SIGTERM, SIG_IGN)
     let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-    term.setEventHandler { set([]); exit(0) }
+    term.setEventHandler {
+        let indices = currentFanIndices()
+        _ = set([], fanIndices: indices)
+        exit(0)
+    }
     term.resume()
-    // A restarted helper cannot trust its previous in-memory forced-mode state.
-    set([])
+
+    helperLog("HELPER STARTED build=\(appDisplayName) source=\(sourceVersion) fans=\(currentFanIndices())")
+    // On launch, clear forced mode before accepting any GUI command.
+    _ = set([], fanIndices: currentFanIndices())
+
     let timer = Timer(timeInterval: 1, repeats: true) { _ in
         #if FANCONTROL_TESTING
         if productionHelperIsLoaded() {
-            set([])
-            fputs("FanControl Test: production helper appeared; returning fans to Auto and stopping.\\n", stderr)
+            _ = set([], fanIndices: currentFanIndices())
+            fputs("FanControl Test: production helper appeared; returning fans to Auto and stopping.\n", stderr)
             exit(78)
         }
         #endif
-        let cpuReadings = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
-            .compactMap { smc.read($0) }
-            .filter { $0.isFinite && $0 > 5 && $0 < 120 }
-        guard !cpuReadings.isEmpty, !cpuReadings.contains(where: { $0 >= 95 }),
-              let data = FileManager.default.contents(atPath: commandPath),
-              let command = try? JSONDecoder().decode(Command.self, from: data),
-              command.time.isFinite,
-              abs(Date().timeIntervalSince1970 - command.time) < 10,
-              command.rpm.count == count,
-              command.rpm.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 20000 }) else {
-            set([])
+
+        let fanIndices = currentFanIndices()
+        guard !fanIndices.isEmpty else {
+            fputs("FanControl helper: no valid fan inventory; manual control disabled.\n", stderr)
             return
         }
-        set(command.rpm)
+
+        // Keep every readable CPU value. Filtering out an extreme or non-finite
+        // reading here could hide a thermal fault if another sensor remains valid.
+        let cpuReadings = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
+            .compactMap { smc.read($0) }
+
+        guard let command = readCommand(),
+              let acceptedRPM = FanControlCore.acceptedCommandRPM(
+                command,
+                now: Date().timeIntervalSince1970,
+                fanCount: fanIndices.count,
+                cpuReadings: cpuReadings
+              ) else {
+            _ = set([], fanIndices: fanIndices)
+            return
+        }
+        helperLog("COMMAND ACCEPTED rpm=\(acceptedRPM)")
+        _ = set(acceptedRPM, fanIndices: fanIndices)
     }
     RunLoop.main.add(timer, forMode: .common)
     withExtendedLifetime(term) { RunLoop.main.run() }

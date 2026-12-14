@@ -158,7 +158,9 @@ cat > "$DAEMON_PLIST" << DAEMON
 <plist version="1.0"><dict>
 <key>Label</key><string>$HELPER_LABEL</string>
 <key>ProgramArguments</key><array><string>$HELPER</string><string>--daemon</string></array>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer>
+<key>StandardOutPath</key><string>/Library/Logs/FanControl-Helper.log</string>
+<key>StandardErrorPath</key><string>/Library/Logs/FanControl-Helper.log</string>
 </dict></plist>
 DAEMON
 chown root:wheel "$DAEMON_PLIST"; chmod 644 "$DAEMON_PLIST"
@@ -180,6 +182,104 @@ sed -i '' \
   -e "s|__BUNDLE_ID__|$BUNDLE_ID|g" \
   "$APP/Contents/Resources/privileged-install.sh"
 chmod 755 "$APP/Contents/Resources/privileged-install.sh"
+
+# First-run installer for the isolated test helper. It installs only the helper
+# and LaunchDaemon; it never replaces the app bundle or touches production paths.
+cat > "$APP/Contents/Resources/install-helper.sh" << 'HELPER_INSTALLER'
+#!/bin/bash
+set -Eeuo pipefail
+SOURCE="$1"
+SUPPORT_DIR="$2"
+HELPER="$3"
+PLIST="$4"
+LABEL="$5"
+OWNER_UID="$6"
+OWNER_GID="$7"
+TEST_BUILD="$8"
+PRODUCTION_PLIST="/Library/LaunchDaemons/local.fancontrol.helper.plist"
+PRODUCTION_WAS_LOADED=0
+
+[[ -x "$SOURCE" ]] || { echo "Не знайдено виконуваний файл тестової програми." >&2; exit 1; }
+[[ "$OWNER_UID" =~ ^[0-9]+$ && "$OWNER_GID" =~ ^[0-9]+$ ]] || { echo "Некоректний власник каталогу команд." >&2; exit 1; }
+if [[ "$TEST_BUILD" == "1" ]] && /bin/launchctl print system/local.fancontrol.helper >/dev/null 2>&1; then
+  [[ -f "$PRODUCTION_PLIST" ]] || { echo "Production Helper активний, але його LaunchDaemon plist не знайдено. Зупини тестування й перевір стабільну інсталяцію." >&2; exit 1; }
+  PRODUCTION_WAS_LOADED=1
+fi
+
+HELPER_DIR="$(dirname "$HELPER")"
+PLIST_DIR="$(dirname "$PLIST")"
+SUPPORT_PARENT="$(dirname "$SUPPORT_DIR")"
+BACKUP="$(/usr/bin/mktemp -d)"
+HAD_HELPER=0
+HAD_PLIST=0
+[[ -f "$HELPER" ]] && { /bin/cp -p "$HELPER" "$BACKUP/helper"; HAD_HELPER=1; }
+[[ -f "$PLIST" ]] && { /bin/cp -p "$PLIST" "$BACKUP/daemon.plist"; HAD_PLIST=1; }
+
+rollback() {
+  local result=$?
+  trap - ERR
+  if [[ "$result" -ne 0 ]]; then
+    /bin/launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
+    /bin/rm -f "$HELPER" "$PLIST" "$HELPER.new"
+    if [[ "$HAD_HELPER" -eq 1 ]]; then /bin/cp -p "$BACKUP/helper" "$HELPER"; fi
+    if [[ "$HAD_PLIST" -eq 1 && "$HAD_HELPER" -eq 1 ]]; then
+      /bin/cp -p "$BACKUP/daemon.plist" "$PLIST"
+      /bin/launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || true
+    fi
+    if [[ "$PRODUCTION_WAS_LOADED" -eq 1 ]]; then
+      /bin/launchctl bootstrap system "$PRODUCTION_PLIST" >/dev/null 2>&1 || true
+    fi
+  fi
+  /bin/rm -rf "$BACKUP"
+  exit "$result"
+}
+trap rollback ERR
+
+# Pause the production daemon only after rollback protection is active.
+if [[ "$PRODUCTION_WAS_LOADED" -eq 1 ]]; then
+  /bin/launchctl bootout system "$PRODUCTION_PLIST"
+  if /bin/launchctl print system/local.fancontrol.helper >/dev/null 2>&1; then
+    echo "Не вдалося безпечно зупинити production Helper." >&2
+    false
+  fi
+fi
+
+/bin/mkdir -p "$HELPER_DIR" "$PLIST_DIR" "$SUPPORT_DIR"
+/usr/sbin/chown "$OWNER_UID:$OWNER_GID" "$SUPPORT_DIR"
+/bin/chmod 755 "$SUPPORT_DIR"
+/bin/launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
+/usr/bin/install -o root -g wheel -m 755 "$SOURCE" "$HELPER.new"
+/bin/mv -f "$HELPER.new" "$HELPER"
+
+/bin/cat > "$PLIST" << DAEMON
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$LABEL</string>
+<key>ProgramArguments</key><array><string>$HELPER</string><string>--daemon</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>10</integer>
+<key>StandardOutPath</key><string>/Library/Logs/FanControl-Test-Helper.log</string>
+<key>StandardErrorPath</key><string>/Library/Logs/FanControl-Test-Helper.log</string>
+</dict></plist>
+DAEMON
+/usr/sbin/chown root:wheel "$HELPER" "$PLIST"
+/bin/chmod 755 "$HELPER"
+/bin/chmod 644 "$PLIST"
+/usr/bin/plutil -lint "$PLIST" >/dev/null
+/usr/bin/touch /Library/Logs/FanControl-Test-Helper.log
+/usr/sbin/chown root:wheel /Library/Logs/FanControl-Test-Helper.log
+/bin/chmod 644 /Library/Logs/FanControl-Test-Helper.log
+/bin/rm -f "$SUPPORT_DIR/command.json"
+/bin/launchctl bootstrap system "$PLIST"
+/bin/sleep 1
+/bin/launchctl print "system/$LABEL" >/dev/null
+trap - ERR
+/bin/rm -rf "$BACKUP"
+echo "Тестовий Helper встановлено й запущено."
+HELPER_INSTALLER
+chmod 755 "$APP/Contents/Resources/install-helper.sh"
 "$APP/Contents/MacOS/FanControl" --icon AppIcon.iconset
 iconutil -c icns AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
 plutil -lint "$APP/Contents/Info.plist"
@@ -221,10 +321,13 @@ sudo tee "$PLIST" >/dev/null << DAEMON
 <plist version="1.0"><dict>
 <key>Label</key><string>$HELPER_LABEL</string>
 <key>ProgramArguments</key><array><string>$HELPER</string><string>--daemon</string></array>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer>
 </dict></plist>
 DAEMON
 sudo chmod 644 "$PLIST"
+sudo touch /Library/Logs/FanControl-Helper.log
+sudo chown root:wheel /Library/Logs/FanControl-Helper.log
+sudo chmod 644 /Library/Logs/FanControl-Helper.log
 sleep 1
 sudo launchctl bootstrap system "$PLIST"
 sudo rm -rf "$APP_DST"

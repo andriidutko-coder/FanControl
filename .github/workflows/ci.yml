@@ -53,6 +53,12 @@ jobs:
       - name: Compile and package isolated test build
         run: bash build.sh --test-package
 
+      - name: Validate generated isolated helper installer
+        run: |
+          test -x FanControl-Test.app/Contents/Resources/install-helper.sh
+          bash -n FanControl-Test.app/Contents/Resources/install-helper.sh
+          grep -q 'PRODUCTION_PLIST' FanControl-Test.app/Contents/Resources/install-helper.sh
+
       - name: Upload Intel packages for hardware validation
         uses: actions/upload-artifact@v4
         with:
