@@ -1,18 +1,24 @@
 name: Build and publish FanControl release
 
 on:
-  workflow_dispatch:
-    inputs:
-      confirm_release:
-        description: "Type PUBLISH to create the public GitHub release"
-        required: true
-        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - main.swift
+      - FanControlCore.swift
+      - Diagnostics.swift
+      - Tests/**
+      - build.sh
+      - version.txt
+      - Assets/**
+      - .github/workflows/release.yml
 
 permissions:
   contents: write
 
 concurrency:
-  group: fancontrol-release-${{ github.ref }}
+  group: fancontrol-release-main
   cancel-in-progress: false
 
 jobs:
@@ -21,15 +27,6 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
-
-      - name: Require explicit release confirmation
-        env:
-          CONFIRM_RELEASE: ${{ inputs.confirm_release }}
-        run: |
-          if [ "$CONFIRM_RELEASE" != "PUBLISH" ]; then
-            echo "Release not published. Type PUBLISH to confirm." >&2
-            exit 1
-          fi
 
       - name: Validate release version
         id: version
@@ -44,24 +41,37 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Check whether this version is already published
+        id: release_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists; no duplicate release will be created."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run fan control core tests
+        if: steps.release_check.outputs.exists == 'false'
         run: |
           swiftc -O FanControlCore.swift Tests/FanControlCoreTests.swift -o /tmp/fancontrol-core-tests
           /tmp/fancontrol-core-tests
 
-      - name: Build Intel app package
+      - name: Build Intel production package
+        if: steps.release_check.outputs.exists == 'false'
         run: bash build.sh --package
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release for in-app updater
+        if: steps.release_check.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; refusing to overwrite it."
-            exit 1
-          fi
           gh release create "$TAG" FanControl-macOS-Intel.zip \
             --target "$GITHUB_SHA" \
-            --title "FanControl ${{ steps.version.outputs.version }}" \
+            --title "FanControl $VERSION" \
             --generate-notes
