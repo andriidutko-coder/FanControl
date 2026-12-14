@@ -159,6 +159,8 @@ cat > "$DAEMON_PLIST" << DAEMON
 <key>Label</key><string>$HELPER_LABEL</string>
 <key>ProgramArguments</key><array><string>$HELPER</string><string>--daemon</string></array>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer>
+<key>StandardOutPath</key><string>/Library/Logs/FanControl-Helper.log</string>
+<key>StandardErrorPath</key><string>/Library/Logs/FanControl-Helper.log</string>
 </dict></plist>
 DAEMON
 chown root:wheel "$DAEMON_PLIST"; chmod 644 "$DAEMON_PLIST"
@@ -258,12 +260,17 @@ fi
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><true/>
 <key>ThrottleInterval</key><integer>10</integer>
+<key>StandardOutPath</key><string>/Library/Logs/FanControl-Test-Helper.log</string>
+<key>StandardErrorPath</key><string>/Library/Logs/FanControl-Test-Helper.log</string>
 </dict></plist>
 DAEMON
 /usr/sbin/chown root:wheel "$HELPER" "$PLIST"
 /bin/chmod 755 "$HELPER"
 /bin/chmod 644 "$PLIST"
 /usr/bin/plutil -lint "$PLIST" >/dev/null
+/usr/bin/touch /Library/Logs/FanControl-Test-Helper.log
+/usr/sbin/chown root:wheel /Library/Logs/FanControl-Test-Helper.log
+/bin/chmod 644 /Library/Logs/FanControl-Test-Helper.log
 /bin/rm -f "$SUPPORT_DIR/command.json"
 /bin/launchctl bootstrap system "$PLIST"
 /bin/sleep 1
@@ -318,6 +325,9 @@ sudo tee "$PLIST" >/dev/null << DAEMON
 </dict></plist>
 DAEMON
 sudo chmod 644 "$PLIST"
+sudo touch /Library/Logs/FanControl-Helper.log
+sudo chown root:wheel /Library/Logs/FanControl-Helper.log
+sudo chmod 644 /Library/Logs/FanControl-Helper.log
 sleep 1
 sudo launchctl bootstrap system "$PLIST"
 sudo rm -rf "$APP_DST"
