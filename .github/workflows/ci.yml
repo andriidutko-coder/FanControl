@@ -52,3 +52,13 @@ jobs:
 
       - name: Compile and package isolated test build
         run: bash build.sh --test-package
+
+      - name: Upload Intel packages for hardware validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: FanControl-1.4-Intel-validation
+          path: |
+            FanControl-macOS-Intel.zip
+            FanControl-macOS-Intel-Test.zip
+          if-no-files-found: error
+          retention-days: 14
