@@ -38,6 +38,11 @@ enum FanControlCore {
         return currentlyActive ? temperature > 78 : temperature >= 85
     }
 
+    // GPU uses the same conservative 85°C engage / 78°C release hysteresis.
+    static func gpuThermalSafetyOverrideActive(temperature: Double, currentlyActive: Bool) -> Bool {
+        thermalSafetyOverrideActive(temperature: temperature, currentlyActive: currentlyActive)
+    }
+
     static func interpolate(_ temperature: Double, curve: [Double]) -> Double? {
         guard temperature.isFinite,
               curve.count == curveTemperatures.count,
