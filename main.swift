@@ -539,7 +539,10 @@ final class Model: ObservableObject {
     private func send(_ rpm: [Double]) {
         #if FANCONTROL_TESTING
         // The test GUI has its own command file and helper. Never compete with production v1.3.
-        guard FileManager.default.fileExists(atPath: helperPath) else { return }
+        guard FileManager.default.fileExists(atPath: helperPath) else {
+            message = "Тестовий Helper не встановлений. Перезапусти FanControl-Test.app, щоб встановити його з підтвердженням адміністратора."
+            return
+        }
         guard !productionHelperIsLoaded() else {
             message = "Тестове керування заблоковане: системний helper стабільної версії ще завантажений."
             return
@@ -1677,6 +1680,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
         tick()
         show()
+        #if FANCONTROL_TESTING
+        installTestHelperIfNeeded()
+        #endif
     }
 
     func tick() {
@@ -1709,6 +1715,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    #if FANCONTROL_TESTING
+    private func installTestHelperIfNeeded() {
+        guard !FileManager.default.fileExists(atPath: helperPath) else { return }
+        guard !productionHelperIsLoaded() else {
+            model.message = "Тестове керування заблоковане: спочатку зупини production Helper стабільної версії."
+            return
+        }
+        guard let installer = Bundle.main.url(forResource: "install-helper", withExtension: "sh"),
+              let executable = Bundle.main.executableURL else {
+            model.message = "Не знайдено інсталятор тестового Helper у пакеті програми."
+            return
+        }
+
+        model.message = "Встановлюю системний Helper. Підтверди запит macOS паролем адміністратора."
+        let script = """
+        on run argv
+            set installerPath to item 1 of argv
+            set helperSource to item 2 of argv
+            set supportPath to item 3 of argv
+            set helperPath to item 4 of argv
+            set plistPath to item 5 of argv
+            set labelName to item 6 of argv
+            set ownerUID to item 7 of argv
+            set ownerGID to item 8 of argv
+            do shell script "/bin/bash " & quoted form of installerPath & " " & quoted form of helperSource & " " & quoted form of supportPath & " " & quoted form of helperPath & " " & quoted form of plistPath & " " & quoted form of labelName & " " & quoted form of ownerUID & " " & quoted form of ownerGID & " 1" with administrator privileges
+        end run
+        """
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = [
+                "-e", script, installer.path, executable.path, supportDir, helperPath,
+                daemonPlistPath, helperLabel, String(getuid()), String(getgid())
+            ]
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = output
+            do {
+                try process.run()
+                process.waitUntilExit()
+                let detail = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if process.terminationStatus == 0,
+                       FileManager.default.fileExists(atPath: helperPath) {
+                        self.model.message = "Тестовий Helper встановлено й запущено. Тепер можна перевіряти ручне керування."
+                        self.model.apply()
+                    } else {
+                        self.model.message = detail.isEmpty
+                            ? "Не вдалося встановити тестовий Helper. Перезапусти програму й повтори встановлення."
+                            : "Помилка встановлення Helper: \(detail.trimmingCharacters(in: .whitespacesAndNewlines))"
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.model.message = "Не вдалося запустити інсталятор Helper: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+    #endif
 
     func applicationWillTerminate(_ n: Notification) { model.restoreAuto() }
 }

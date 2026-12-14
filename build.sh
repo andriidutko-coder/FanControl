@@ -180,6 +180,85 @@ sed -i '' \
   -e "s|__BUNDLE_ID__|$BUNDLE_ID|g" \
   "$APP/Contents/Resources/privileged-install.sh"
 chmod 755 "$APP/Contents/Resources/privileged-install.sh"
+
+# First-run installer for the isolated test helper. It installs only the helper
+# and LaunchDaemon; it never replaces the app bundle or touches production paths.
+cat > "$APP/Contents/Resources/install-helper.sh" << 'HELPER_INSTALLER'
+#!/bin/bash
+set -Eeuo pipefail
+SOURCE="$1"
+SUPPORT_DIR="$2"
+HELPER="$3"
+PLIST="$4"
+LABEL="$5"
+OWNER_UID="$6"
+OWNER_GID="$7"
+TEST_BUILD="$8"
+
+[[ -x "$SOURCE" ]] || { echo "Не знайдено виконуваний файл тестової програми." >&2; exit 1; }
+[[ "$OWNER_UID" =~ ^[0-9]+$ && "$OWNER_GID" =~ ^[0-9]+$ ]] || { echo "Некоректний власник каталогу команд." >&2; exit 1; }
+if [[ "$TEST_BUILD" == "1" ]] && /bin/launchctl print system/local.fancontrol.helper >/dev/null 2>&1; then
+  echo "Спочатку закрий production FanControl і зупини його системний Helper. Тестовий Helper не можна запускати паралельно." >&2
+  exit 1
+fi
+
+HELPER_DIR="$(dirname "$HELPER")"
+PLIST_DIR="$(dirname "$PLIST")"
+SUPPORT_PARENT="$(dirname "$SUPPORT_DIR")"
+BACKUP="$(/usr/bin/mktemp -d)"
+HAD_HELPER=0
+HAD_PLIST=0
+[[ -f "$HELPER" ]] && { /bin/cp -p "$HELPER" "$BACKUP/helper"; HAD_HELPER=1; }
+[[ -f "$PLIST" ]] && { /bin/cp -p "$PLIST" "$BACKUP/daemon.plist"; HAD_PLIST=1; }
+
+rollback() {
+  local result=$?
+  trap - ERR
+  if [[ "$result" -ne 0 ]]; then
+    /bin/launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
+    /bin/rm -f "$HELPER" "$PLIST" "$HELPER.new"
+    if [[ "$HAD_HELPER" -eq 1 ]]; then /bin/cp -p "$BACKUP/helper" "$HELPER"; fi
+    if [[ "$HAD_PLIST" -eq 1 ]]; then
+      /bin/cp -p "$BACKUP/daemon.plist" "$PLIST"
+      /bin/launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || true
+    fi
+  fi
+  /bin/rm -rf "$BACKUP"
+  exit "$result"
+}
+trap rollback ERR
+
+/bin/mkdir -p "$HELPER_DIR" "$PLIST_DIR" "$SUPPORT_DIR"
+/usr/sbin/chown "$OWNER_UID:$OWNER_GID" "$SUPPORT_DIR"
+/bin/chmod 755 "$SUPPORT_DIR"
+/bin/launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
+/usr/sbin/install -o root -g wheel -m 755 "$SOURCE" "$HELPER.new"
+/bin/mv -f "$HELPER.new" "$HELPER"
+
+/bin/cat > "$PLIST" << DAEMON
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$LABEL</string>
+<key>ProgramArguments</key><array><string>$HELPER</string><string>--daemon</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>10</integer>
+</dict></plist>
+DAEMON
+/usr/sbin/chown root:wheel "$HELPER" "$PLIST"
+/bin/chmod 755 "$HELPER"
+/bin/chmod 644 "$PLIST"
+/usr/bin/plutil -lint "$PLIST" >/dev/null
+/bin/rm -f "$SUPPORT_DIR/command.json"
+/bin/launchctl bootstrap system "$PLIST"
+/bin/sleep 1
+/bin/launchctl print "system/$LABEL" >/dev/null
+trap - ERR
+/bin/rm -rf "$BACKUP"
+echo "Тестовий Helper встановлено й запущено."
+HELPER_INSTALLER
+chmod 755 "$APP/Contents/Resources/install-helper.sh"
 "$APP/Contents/MacOS/FanControl" --icon AppIcon.iconset
 iconutil -c icns AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
 plutil -lint "$APP/Contents/Info.plist"
