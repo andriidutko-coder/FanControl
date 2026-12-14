@@ -237,7 +237,9 @@ final class Model: ObservableObject {
     var sleeping = false
     private var last: [Int: Double] = [:]
     private var hotTicks = 0
-    @Published private(set) var thermalSafetyActive = false
+    @Published private(set) var cpuThermalSafetyActive = false
+    @Published private(set) var gpuThermalSafetyActive = false
+    var thermalSafetyActive: Bool { cpuThermalSafetyActive || gpuThermalSafetyActive }
     private var lastAlert = Date.distantPast
     private var onBattery: Bool?
     private var diagnosticEvents: [String] = []
@@ -349,6 +351,8 @@ final class Model: ObservableObject {
             "temperaturesCelsius": temperatureValues,
             "fans": fanValues,
             "settings": settingValues,
+            "cpuThermalSafetyActive": cpuThermalSafetyActive,
+            "gpuThermalSafetyActive": gpuThermalSafetyActive,
             "thermalSafetyActive": thermalSafetyActive,
             "command": command.map { ["timestamp": $0.time, "ageSeconds": timestamp.timeIntervalSince1970 - $0.time, "requestedRPM": $0.rpm] as [String: Any] } as Any? ?? NSNull()
         ])
@@ -675,31 +679,55 @@ final class Model: ObservableObject {
     }
 
     var cpuMax: Double { temps.filter { $0.key.hasPrefix("TC") && $0.value > 5 && $0.value < 125 }.values.max() ?? 0 }
+    var gpuMax: Double {
+        ["TG0P", "TG0D", "TGDD"].compactMap { key in
+            guard let value = temps[key], value.isFinite, value > 5, value < 125 else { return nil }
+            return value
+        }.max() ?? 0
+    }
 
     func apply(ramp: Bool = false) {
         guard settings.count == fans.count, !sleeping else { return }
 
-        // Missing or invalid CPU telemetry returns control to macOS rather than
-        // leaving a forced manual command active.
-        guard cpuMax > 5, cpuMax < 125 else {
-            if thermalSafetyActive {
-                thermalSafetyActive = false
-                recordDiagnosticEvent("Тепловий захист вимкнено: немає достовірної температури CPU")
-            }
+        // CPU and GPU protection are evaluated independently. A missing reading
+        // for one chip must never disable protection for the other.
+        let cpuTelemetryValid = cpuMax > 5 && cpuMax < 125
+        let gpuTelemetryValid = gpuMax > 5 && gpuMax < 125
+
+        let wasCPUActive = cpuThermalSafetyActive
+        if cpuTelemetryValid {
+            cpuThermalSafetyActive = FanControlCore.thermalSafetyOverrideActive(
+                temperature: cpuMax,
+                currentlyActive: cpuThermalSafetyActive
+            )
+        } else {
+            cpuThermalSafetyActive = false
+        }
+        if cpuThermalSafetyActive != wasCPUActive {
+            recordDiagnosticEvent(cpuThermalSafetyActive
+                ? "ТЕПЛОВИЙ ЗАХИСТ: CPU >= 85°C, встановлено максимальні оберти"
+                : "ТЕПЛОВИЙ ЗАХИСТ: CPU <= 78°C або втрачено датчик, повернення до вибраного режиму")
+        }
+
+        let wasGPUActive = gpuThermalSafetyActive
+        if gpuTelemetryValid {
+            gpuThermalSafetyActive = FanControlCore.gpuThermalSafetyOverrideActive(
+                temperature: gpuMax,
+                currentlyActive: gpuThermalSafetyActive
+            )
+        } else {
+            gpuThermalSafetyActive = false
+        }
+        if gpuThermalSafetyActive != wasGPUActive {
+            recordDiagnosticEvent(gpuThermalSafetyActive
+                ? "ТЕПЛОВИЙ ЗАХИСТ: GPU >= 85°C, встановлено максимальні оберти"
+                : "ТЕПЛОВИЙ ЗАХИСТ: GPU <= 78°C або втрачено датчик, повернення до вибраного режиму")
+        }
+
+        guard cpuTelemetryValid || gpuTelemetryValid else {
             for i in fans.indices { fans[i].target = 0 }
             send(fans.map { _ in 0.0 })
             return
-        }
-
-        let wasActive = thermalSafetyActive
-        thermalSafetyActive = FanControlCore.thermalSafetyOverrideActive(
-            temperature: cpuMax,
-            currentlyActive: thermalSafetyActive
-        )
-        if thermalSafetyActive != wasActive {
-            recordDiagnosticEvent(thermalSafetyActive
-                ? "ТЕПЛОВИЙ ЗАХИСТ: CPU >= 85°C, встановлено максимальні оберти"
-                : "ТЕПЛОВИЙ ЗАХИСТ: CPU <= 78°C, повернення до вибраного режиму")
         }
 
         var out: [Double] = []
@@ -1806,7 +1834,7 @@ struct ContentView: View {
                 }
                 Spacer(minLength: 8)
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text(m.thermalSafetyActive ? "ЗАХИСТ CPU" : setting.wrappedValue.mode == 0 ? "АВТО" : setting.wrappedValue.mode == 1 ? "РУЧНИЙ" : "КРИВА")
+                    Text(m.cpuThermalSafetyActive && m.gpuThermalSafetyActive ? "ЗАХИСТ CPU + GPU" : m.gpuThermalSafetyActive ? "ЗАХИСТ GPU" : m.cpuThermalSafetyActive ? "ЗАХИСТ CPU" : setting.wrappedValue.mode == 0 ? "АВТО" : setting.wrappedValue.mode == 1 ? "РУЧНИЙ" : "КРИВА")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(m.thermalSafetyActive ? rose : (setting.wrappedValue.mode == 0 ? .secondary : air))
                     Text("Мін. \(Int(fan.min))").font(.caption2).foregroundStyle(.tertiary)
