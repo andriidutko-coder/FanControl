@@ -1749,17 +1749,18 @@ func runDaemon() -> Never {
         let cpuReadings = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
             .compactMap { smc.read($0) }
             .filter { $0.isFinite && $0 > 5 && $0 < 120 }
-        guard !cpuReadings.isEmpty, !cpuReadings.contains(where: { $0 >= 95 }),
-              let data = FileManager.default.contents(atPath: commandPath),
+        guard let data = FileManager.default.contents(atPath: commandPath),
               let command = try? JSONDecoder().decode(Command.self, from: data),
-              command.time.isFinite,
-              abs(Date().timeIntervalSince1970 - command.time) < 10,
-              command.rpm.count == count,
-              command.rpm.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 20000 }) else {
+              let acceptedRPM = FanControlCore.acceptedCommandRPM(
+                command,
+                now: Date().timeIntervalSince1970,
+                fanCount: count,
+                cpuReadings: cpuReadings
+              ) else {
             set([])
             return
         }
-        set(command.rpm)
+        set(acceptedRPM)
     }
     RunLoop.main.add(timer, forMode: .common)
     withExtendedLifetime(term) { RunLoop.main.run() }
