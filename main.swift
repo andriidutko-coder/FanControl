@@ -27,10 +27,14 @@ final class SMC {
     }
 
     // Структура SMC: 80 байтів
+    private(set) var lastCallDiagnostic = "not called"
+    private(set) var lastWriteDiagnostic = "no write attempted"
+
     private func call(_ input: inout [UInt8]) -> [UInt8]? {
         var output = [UInt8](repeating: 0, count: 80)
         var size = 80
         let r = IOConnectCallStructMethod(conn, 2, &input, 80, &output, &size)
+        lastCallDiagnostic = "IOReturn=\(r) status=\(output[40]) outputSize=\(size)"
         return r == kIOReturnSuccess && output[40] == 0 ? output : nil
     }
     private func put(_ v: UInt32, _ buf: inout [UInt8], _ at: Int) {
@@ -73,17 +77,49 @@ final class SMC {
 
     @discardableResult
     func write(_ key: String, _ value: Double) -> Bool {
-        guard let k = info(key) else { return false }
+        guard value.isFinite else {
+            lastWriteDiagnostic = "\(key): rejected non-finite value \(value)"
+            return false
+        }
+        guard let k = info(key) else {
+            lastWriteDiagnostic = "\(key): key-info read failed (\(lastCallDiagnostic))"
+            return false
+        }
+        guard k.size > 0, k.size <= 32 else {
+            lastWriteDiagnostic = "\(key): invalid key size \(k.size), type=\(k.type)"
+            return false
+        }
         var i = [UInt8](repeating: 0, count: 80)
         put(fourCC(key), &i, 0); put(k.size, &i, 28); i[42] = 6
         switch k.type {
         case "flt ": put(Float(value).bitPattern, &i, 48)
-        case "fpe2": let v = Int(value * 4); i[48] = UInt8(v >> 8 & 255); i[49] = UInt8(v & 255)
-        case "ui8 ": i[48] = UInt8(value)
-        case "ui16": let v = Int(value); i[48] = UInt8(v >> 8 & 255); i[49] = UInt8(v & 255)
-        default: return false
+        case "fpe2":
+            let raw = value * 4
+            guard raw >= 0, raw <= Double(UInt16.max) else {
+                lastWriteDiagnostic = "\(key): fpe2 value out of range \(value)"
+                return false
+            }
+            let v = Int(raw.rounded())
+            i[48] = UInt8(v >> 8 & 255); i[49] = UInt8(v & 255)
+        case "ui8 ":
+            guard value >= 0, value <= Double(UInt8.max), value.rounded() == value else {
+                lastWriteDiagnostic = "\(key): ui8 value out of range \(value)"
+                return false
+            }
+            i[48] = UInt8(value)
+        case "ui16":
+            guard value >= 0, value <= Double(UInt16.max), value.rounded() == value else {
+                lastWriteDiagnostic = "\(key): ui16 value out of range \(value)"
+                return false
+            }
+            let v = Int(value); i[48] = UInt8(v >> 8 & 255); i[49] = UInt8(v & 255)
+        default:
+            lastWriteDiagnostic = "\(key): unsupported SMC type \(k.type), size=\(k.size)"
+            return false
         }
-        return call(&i) != nil
+        let success = call(&i) != nil
+        lastWriteDiagnostic = "\(key): value=\(value) type=\(k.type) size=\(k.size) success=\(success) (\(lastCallDiagnostic))"
+        return success
     }
 
     func fanCount() -> Int {
@@ -152,6 +188,18 @@ let isTestBuild = false
 let commandPath = supportDir + "/command.json"
 let appLaunchDate = Date()
 #if FANCONTROL_TESTING
+func launchDaemonIsLoaded() -> Bool {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    process.arguments = ["print", "system/\(helperLabel)"]
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    do {
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    } catch { return false }
+}
 func productionHelperIsLoaded() -> Bool {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -1718,7 +1766,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     #if FANCONTROL_TESTING
     private func installTestHelperIfNeeded() {
-        guard !FileManager.default.fileExists(atPath: helperPath) else { return }
+        guard let executable = Bundle.main.executableURL else {
+            model.message = "Не знайдено виконуваний файл тестової програми."
+            return
+        }
+
+        // The test app can be updated while the privileged helper remains installed.
+        // Compare the actual executable bytes so a stale root helper is never reused.
+        func sha256(at url: URL) -> String? {
+            guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return nil }
+            return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        let bundledHash = sha256(at: executable)
+        let installedHash = sha256(at: URL(fileURLWithPath: helperPath))
+        let plistExists = FileManager.default.fileExists(atPath: daemonPlistPath)
+        let helperLoaded = launchDaemonIsLoaded()
+        guard bundledHash == nil || bundledHash != installedHash || !plistExists || !helperLoaded else {
+            model.message = "Тестовий Helper актуальний."
+            return
+        }
+
         if productionHelperIsLoaded() {
             let alert = NSAlert()
             alert.messageText = "Тимчасово призупинити стабільний Helper?"
@@ -1730,8 +1797,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
         }
-        guard let installer = Bundle.main.url(forResource: "install-helper", withExtension: "sh"),
-              let executable = Bundle.main.executableURL else {
+        guard let installer = Bundle.main.url(forResource: "install-helper", withExtension: "sh") else {
             model.message = "Не знайдено інсталятор тестового Helper у пакеті програми."
             return
         }
@@ -1806,6 +1872,11 @@ func runDaemon() -> Never {
 
     // SMC writes can become visible to reads asynchronously. Poll briefly
     // instead of treating an immediate stale read as a rejected write.
+    func helperLog(_ message: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        fputs("[\(stamp)] \(message)\\n", stderr)
+    }
+
     func waitForSMCValue(_ key: String, expected: Double, tolerance: Double = 0.5) -> Bool {
         for _ in 0..<20 {
             if let value = smc.read(key), value.isFinite,
@@ -1814,6 +1885,8 @@ func runDaemon() -> Never {
             }
             usleep(50_000)
         }
+        let observed = smc.read(key).map(String.init) ?? "unreadable"
+        helperLog("READBACK TIMEOUT key=\(key) expected=\(expected) observed=\(observed)")
         return false
     }
 
@@ -1844,8 +1917,14 @@ func runDaemon() -> Never {
 
         let modeKey = "F\(index)Md"
         if smc.read(modeKey) != nil {
-            guard smc.write(modeKey, 1),
-                  waitForSMCValue(modeKey, expected: 1) else { return false }
+            guard smc.write(modeKey, 1) else {
+                helperLog("MODE WRITE FAILED fan=\(index): \(smc.lastWriteDiagnostic)")
+                return false
+            }
+            guard waitForSMCValue(modeKey, expected: 1) else {
+                helperLog("MODE READBACK FAILED fan=\(index): \(smc.lastWriteDiagnostic)")
+                return false
+            }
         } else {
             guard let state = smc.read("FS! "), state.isFinite,
                   state >= 0, state <= 255, state.rounded() == state else { return false }
@@ -1855,11 +1934,17 @@ func runDaemon() -> Never {
         }
 
         let target = min(max(rpm, minimum), maximum)
-        guard smc.write(targetKey, target),
-              waitForSMCValue(targetKey, expected: target, tolerance: 2) else {
+        guard smc.write(targetKey, target) else {
+            helperLog("TARGET WRITE FAILED fan=\(index) target=\(target): \(smc.lastWriteDiagnostic)")
             _ = setAuto(index)
             return false
         }
+        guard waitForSMCValue(targetKey, expected: target, tolerance: 2) else {
+            helperLog("TARGET READBACK FAILED fan=\(index) target=\(target): \(smc.lastWriteDiagnostic)")
+            _ = setAuto(index)
+            return false
+        }
+        helperLog("MANUAL ACTIVE fan=\(index) target=\(target)")
         return true
     }
 
