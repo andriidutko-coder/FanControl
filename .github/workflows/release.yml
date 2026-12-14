@@ -1,11 +1,12 @@
 name: Build and publish FanControl release
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - version.txt
+  workflow_dispatch:
+    inputs:
+      confirm_release:
+        description: "Type PUBLISH to create the public GitHub release"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -21,6 +22,15 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Require explicit release confirmation
+        env:
+          CONFIRM_RELEASE: ${{ inputs.confirm_release }}
+        run: |
+          if [ "$CONFIRM_RELEASE" != "PUBLISH" ]; then
+            echo "Release not published. Type PUBLISH to confirm." >&2
+            exit 1
+          fi
+
       - name: Validate release version
         id: version
         shell: bash
@@ -34,11 +44,15 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Run fan control core tests
+        run: |
+          swiftc -O FanControlCore.swift Tests/FanControlCoreTests.swift -o /tmp/fancontrol-core-tests
+          /tmp/fancontrol-core-tests
+
       - name: Build Intel app package
         run: bash build.sh --package
 
       - name: Publish GitHub Release
-        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

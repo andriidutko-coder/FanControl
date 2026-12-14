@@ -7,6 +7,7 @@ import IOKit
 import IOKit.ps
 import CryptoKit
 import UserNotifications
+import Darwin
 
 // MARK: - SMC
 
@@ -89,44 +90,82 @@ final class SMC {
 
 // MARK: - Модель
 
-struct FanSetting: Codable {
-    var mode = 0          // 0 авто, 1 фіксовані оберти, 2 за датчиком
-    var rpm = 3000.0
-    var sensor = "CPU"
-    var curve = [0.0, 15, 40, 75, 100]   // % обертів при curveTemps
-}
-
 struct Fan: Identifiable {
     let id: Int
-    var actual = 0.0, min = 0.0, max = 1.0, target = 0.0
+    var actual = 0.0, min = 0.0, max = 0.0, target = 0.0
+    var actualValid = false
+    var limitsValid = false
 }
 
 let sensors: [(String, String)] = [
-    ("CPU", "CPU, найгарячіша точка"), ("TC0P", "CPU, поруч"), ("TC0D", "CPU, кристал"), ("TC0E", "CPU, кристал 2"),
+    ("CPU", "CPU, максимум із TC*"), ("TC0P", "CPU, поруч"), ("TC0D", "CPU, кристал"), ("TC0E", "CPU, кристал 2"),
     ("TC0F", "CPU, кристал 3"), ("TCXC", "CPU, PECI"), ("TG0P", "GPU, поруч"), ("TG0D", "GPU, кристал"), ("TGDD", "GPU Radeon"),
     ("TB0T", "Батарея"), ("Ts0P", "Упор для долонь, лівий"), ("Ts1P", "Упор для долонь, правий"),
     ("TaLC", "Повітря зліва"), ("TaRC", "Повітря справа"), ("Tm0P", "Материнська плата"), ("TW0P", "Wi‑Fi")]
 func label(_ k: String) -> String { sensors.first { $0.0 == k }?.1 ?? k }
-let curveTemps = [40.0, 55, 65, 75, 90]
-let supportDir = "/Library/Application Support/FanControl"
-let commandPath = supportDir + "/command.json"
-struct Command: Codable { let time: Double; let rpm: [Double] }   // 0 = авто
-func interpolate(_ t: Double, _ v: [Double]) -> Double {
-    if t <= curveTemps[0] { return v[0] }
-    for i in 1..<curveTemps.count where t <= curveTemps[i] {
-        return v[i-1] + (v[i] - v[i-1]) * (t - curveTemps[i-1]) / (curveTemps[i] - curveTemps[i-1])
-    }
-    return v[v.count - 1]
+
+private func sysctlString(_ name: String) -> String? {
+    var size = 0
+    guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 1 else { return nil }
+    var buffer = [CChar](repeating: 0, count: size)
+    guard sysctlbyname(name, &buffer, &size, nil, 0) == 0 else { return nil }
+    return String(cString: buffer)
 }
+let curveTemps = FanControlCore.curveTemperatures
+#if FANCONTROL_TESTING
+let supportDir = "/Library/Application Support/FanControl-Test"
+let helperPath = "/Library/PrivilegedHelperTools/local.fancontrol.test.helper"
+let daemonPlistPath = "/Library/LaunchDaemons/local.fancontrol.test.helper.plist"
+let helperLabel = "local.fancontrol.test.helper"
+let agentLabel = "local.fancontrol.test"
+let appBundleIdentifier = "local.fancontrol.test"
+let appDisplayName = "FanControl Test"
+let isTestBuild = true
+#else
+let supportDir = "/Library/Application Support/FanControl"
+let helperPath = "/Library/PrivilegedHelperTools/local.fancontrol.helper"
+let daemonPlistPath = "/Library/LaunchDaemons/local.fancontrol.helper.plist"
+let helperLabel = "local.fancontrol.helper"
+let agentLabel = "local.fancontrol"
+let appBundleIdentifier = "local.fancontrol"
+let appDisplayName = "FanControl"
+let isTestBuild = false
+#endif
+let commandPath = supportDir + "/command.json"
+let appLaunchDate = Date()
+#if FANCONTROL_TESTING
+func productionHelperIsLoaded() -> Bool {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    process.arguments = ["print", "system/local.fancontrol.helper"]
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    do {
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    } catch {
+        // Fail closed if helper state cannot be checked.
+        return true
+    }
+}
+#endif
 struct Sample { let temp: Double; let rpm: Double }
 
 final class Model: ObservableObject {
     let smc: SMC
     @Published var fans: [Fan] = []
     @Published var temps: [String: Double] = [:]
-    @Published var settings: [FanSetting] = [] { didSet { save(settings, "current"); apply() } }
+    @Published var settings: [FanSetting] = [] {
+        didSet {
+            save(settings, "current")
+            recordDiagnosticEvent("Змінено профіль керування вентиляторами")
+            apply()
+        }
+    }
     @Published var message = ""
-    let keys: [String]
+    @Published var keys: [String] = []
+    @Published var availableKeys: [String] = []
     @Published var history: [Sample] = []
     @Published var check = ""
     var sleeping = false
@@ -134,17 +173,166 @@ final class Model: ObservableObject {
     private var hotTicks = 0
     private var lastAlert = Date.distantPast
     private var onBattery: Bool?
+    private var diagnosticEvents: [String] = []
+    private var lastRefreshAt = Date.distantPast
+
+    private func recordDiagnosticEvent(_ message: String) {
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        diagnosticEvents.append("\(timestamp) \(message)")
+        if diagnosticEvents.count > 200 {
+            diagnosticEvents.removeFirst(diagnosticEvents.count - 200)
+        }
+    }
+
+    func makeDiagnosticReportData() throws -> Data {
+        let sensorKeys = sensors.map { $0.0 }.filter { $0 != "CPU" }
+        let fanKeys = fans.flatMap {
+            ["F\($0.id)Ac", "F\($0.id)Mn", "F\($0.id)Mx", "F\($0.id)Tg", "F\($0.id)Md"]
+        } + ["FS! "]
+        let allKeys = Array(Set(["FNum"] + sensorKeys + fanKeys)).sorted()
+        let keyStates: [[String: Any]] = allKeys.map { key in
+            let value = smc.read(key)
+            let valid = value?.isFinite == true
+            let isTemperatureKey = sensorKeys.contains(key)
+            let acceptedForDisplay = valid && (!isTemperatureKey || (value! > 5 && value! < 125))
+            return [
+                "key": key,
+                "readable": valid,
+                "acceptedForDisplay": acceptedForDisplay,
+                "value": valid ? (value! as Any) : (NSNull() as Any)
+            ]
+        }
+        let fanRows: [[String: Any]] = fans.map { fan in
+            [
+                "index": fan.id,
+                "actualRPM": fan.actualValid ? (fan.actual as Any) : (NSNull() as Any),
+                "minimumRPM": fan.limitsValid ? (fan.min as Any) : (NSNull() as Any),
+                "maximumRPM": fan.limitsValid ? (fan.max as Any) : (NSNull() as Any),
+                "targetRPM": fan.target > 0 ? (fan.target as Any) : (NSNull() as Any),
+                "hardwareTargetRPM": smc.read("F\(fan.id)Tg").map { $0 as Any } ?? NSNull(),
+                "hardwareMode": smc.read("F\(fan.id)Md").map { $0 as Any } ?? NSNull(),
+                "actualValid": fan.actualValid,
+                "limitsValid": fan.limitsValid
+            ]
+        }
+        let settingRows: [[String: Any]] = settings.enumerated().map { index, setting in
+            [
+                "fanIndex": index,
+                "mode": setting.mode,
+                "modeName": setting.mode == 0 ? "auto" : setting.mode == 1 ? "manual" : "curve",
+                "manualRPMSetting": setting.mode == 1 && setting.rpm.isFinite ? (setting.rpm as Any) : (NSNull() as Any),
+                "manualRPMSettingApplies": setting.mode == 1,
+                "sensor": setting.sensor,
+                "curvePercent": setting.curve
+            ]
+        }
+        let temperatureRows: [String: Any] = temps.mapValues { value in
+            value.isFinite ? (value as Any) : (NSNull() as Any)
+        }
+        let missingKeys = keyStates.filter { ($0["readable"] as? Bool) != true }.compactMap { $0["key"] as? String }
+        let commandData = FileManager.default.contents(atPath: commandPath)
+        let command = commandData.flatMap { try? JSONDecoder().decode(Command.self, from: $0) }
+        let commandAge = command.map { Date().timeIntervalSince1970 - $0.time }
+
+        var architecture = "unknown"
+        #if arch(x86_64)
+        architecture = "x86_64"
+        #elseif arch(arm64)
+        architecture = "arm64"
+        #endif
+
+        let appReport: [String: Any] = [
+            "name": appDisplayName,
+            "buildVariant": isTestBuild ? "test-isolated" : "production",
+            "version": appVersion,
+            "sourceVersion": sourceVersion,
+            "launchedAt": ISO8601DateFormatter().string(from: appLaunchDate),
+            "appUptimeSeconds": max(0, Date().timeIntervalSince(appLaunchDate)),
+            "systemUptimeSeconds": ProcessInfo.processInfo.systemUptime
+        ]
+
+        let systemReport: [String: Any] = [
+            "macOS": ProcessInfo.processInfo.operatingSystemVersionString,
+            "macOSBuild": (sysctlString("kern.osversion") as Any?) ?? NSNull(),
+            "modelIdentifier": (sysctlString("hw.model") as Any?) ?? NSNull(),
+            "cpuModel": (sysctlString("machdep.cpu.brand_string") as Any?) ?? NSNull(),
+            "logicalCPUCount": ProcessInfo.processInfo.processorCount,
+            "architecture": architecture
+        ]
+
+        let latestCommandReport: [String: Any] = [
+            "timestamp": command?.time as Any? ?? NSNull(),
+            "ageSeconds": commandAge as Any? ?? NSNull(),
+            "freshWithin10Seconds": commandAge.map { $0 >= 0 && $0 < 10 } ?? false,
+            "requestedRPM": command?.rpm as Any? ?? NSNull()
+        ]
+
+        let telemetryReport: [String: Any] = [
+            "source": "AppleSMC direct key reads",
+            "smcConnection": "available",
+            "helperExecutablePresent": FileManager.default.fileExists(atPath: helperPath),
+            "launchDaemonPlistPresent": FileManager.default.fileExists(atPath: daemonPlistPath),
+            "helperLabel": helperLabel,
+            "isolatedTestBuild": isTestBuild,
+            "commandFilePresent": FileManager.default.fileExists(atPath: commandPath),
+            "latestCommand": latestCommandReport,
+            "lastRefreshAt": lastRefreshAt == Date.distantPast
+                ? (NSNull() as Any) : (ISO8601DateFormatter().string(from: lastRefreshAt) as Any),
+            "cpuMaxFromTCKeysCelsius": cpuMax > 0 ? (cpuMax as Any) : (NSNull() as Any),
+            "temperaturesCelsius": temperatureRows,
+            "fanCountFromSMC": smc.read("FNum").map { $0 as Any } ?? NSNull(),
+            "fans": fanRows,
+            "smcKeyReadStatus": keyStates,
+            "unreadableSMCKeys": missingKeys
+        ]
+
+        let controlReport: [String: Any] = [
+            "settings": settingRows,
+            "lastIndependentVerification": check.isEmpty ? (NSNull() as Any) : (check as Any)
+        ]
+
+        let privacyReport: [String: Any] = [
+            "hostnameIncluded": false,
+            "serialNumbersIncluded": false,
+            "userPathsIncluded": false,
+            "credentialsIncluded": false,
+            "independentPowermetricsNotAutomaticallyCollected": true
+        ]
+
+        let report: [String: Any] = [
+            "schemaVersion": 2,
+            "generatedAt": ISO8601DateFormatter().string(from: Date()),
+            "app": appReport,
+            "system": systemReport,
+            "telemetry": telemetryReport,
+            "control": controlReport,
+            "diagnosticEvents": diagnosticEvents,
+            "privacy": privacyReport
+        ]
+
+        guard JSONSerialization.isValidJSONObject(report) else {
+            throw NSError(domain: "FanControlDiagnostics", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Не вдалося сформувати коректний JSON-звіт."])
+        }
+        return try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+    }
 
     init(_ smc: SMC) {
         self.smc = smc
-        keys = sensors.map { $0.0 }.filter { $0 == "CPU" || (smc.read($0).map { $0 > 5 && $0 < 125 } ?? false) }
-        let count = Int(smc.read("FNum") ?? 0)
-        fans = (0..<count).map {
-            Fan(id: $0, min: smc.read("F\($0)Mn") ?? 1200, max: smc.read("F\($0)Mx") ?? 5500)
+        let countValue = smc.read("FNum") ?? 0
+        let count = countValue.isFinite && countValue >= 0 && countValue <= 8 ? Int(countValue) : 0
+        fans = (0..<count).map { index in
+            let minimum = smc.read("F\(index)Mn")
+            let maximum = smc.read("F\(index)Mx")
+            let valid = minimum.map { $0.isFinite && $0 >= 0 } == true
+                && maximum.map { $0.isFinite && $0 >= 0 } == true
+                && (maximum ?? -1) >= (minimum ?? 0)
+            return Fan(id: index, min: minimum ?? 0, max: maximum ?? 0, limitsValid: valid)
         }
         let saved = load("current") ?? []
-        settings = saved.count == count ? saved : Array(repeating: FanSetting(), count: count)
+        settings = FanControlCore.normalizedSettings(saved, fanCount: count)
         refresh()
+        recordDiagnosticEvent("FanControl запущено; SMC-з'єднання активне")
     }
 
     private func save(_ s: [FanSetting], _ name: String) {
@@ -161,17 +349,48 @@ final class Model: ObservableObject {
             return s
         }
     }
-    func saveCustom() { save(settings, "custom"); message = "Профіль збережено" }
+    func saveCustom() {
+        save(settings, "custom")
+        recordDiagnosticEvent("Користувацький профіль збережено")
+        message = "Профіль збережено"
+    }
     func loadCustom() {
         if let s = load("custom"), s.count == fans.count { settings = s }
         else { message = "Збереженого профілю ще немає" }
     }
 
     func refresh() {
-        for k in keys where k != "CPU" { temps[k] = smc.read(k).flatMap { $0 > 5 && $0 < 125 ? $0 : nil } }
+        lastRefreshAt = Date()
+        // Re-read every known sensor each cycle. Missing/invalid readings are removed,
+        // never retained as stale values or replaced with invented temperatures.
+        let readings = Dictionary(uniqueKeysWithValues: sensors.compactMap { key, _ -> (String, Double)? in
+            guard key != "CPU", let value = smc.read(key),
+                  value.isFinite, value > 5, value < 125 else { return nil }
+            return (key, value)
+        })
+        temps = readings
+        keys = ["CPU"] + sensors.map { $0.0 }.filter { $0 != "CPU" }
+        availableKeys = (cpuMax > 5 ? ["CPU"] : []) + sensors.map { $0.0 }.filter { $0 != "CPU" && readings[$0] != nil }
         temps["CPU"] = cpuMax > 0 ? cpuMax : nil
-        for i in fans.indices { fans[i].actual = smc.read("F\(i)Ac") ?? 0 }
-        let rpm = fans.map { $0.actual }.max() ?? 0
+
+        for i in fans.indices {
+            let minimum = smc.read("F\(i)Mn")
+            let maximum = smc.read("F\(i)Mx")
+            fans[i].limitsValid = minimum.map { $0.isFinite && $0 >= 0 } == true
+                && maximum.map { $0.isFinite && $0 >= 0 } == true
+                && (maximum ?? -1) >= (minimum ?? 0)
+            fans[i].min = minimum ?? 0
+            fans[i].max = maximum ?? 0
+
+            if let value = smc.read("F\(i)Ac"), value.isFinite, value >= 0, value <= 20000 {
+                fans[i].actual = value
+                fans[i].actualValid = true
+            } else {
+                fans[i].actual = 0
+                fans[i].actualValid = false
+            }
+        }
+        let rpm = fans.filter { $0.actualValid }.map { $0.actual }.max() ?? 0
         history.append(Sample(temp: cpuMax, rpm: rpm))
         if history.count > 1800 { history.removeFirst() }
         automate()
@@ -202,51 +421,130 @@ final class Model: ObservableObject {
         settings = fans.map { _ in FanSetting(mode: 2, rpm: 3000, sensor: "CPU", curve: points) }
     }
 
-    // Незалежна перевірка системною утилітою Apple
+    // Independent cross-check: Apple's powermetrics versus live AppleSMC reads.
     func verify() {
+        recordDiagnosticEvent("Запущено незалежну перевірку powermetrics")
         var error: NSDictionary?
-        let script = "do shell script \"/usr/bin/powermetrics --samplers smc -n 1 -i 200\" with administrator privileges"
-        let text = NSAppleScript(source: script)?.executeAndReturnError(&error).stringValue ?? ""
-        let lines = text.split(whereSeparator: \.isNewline).filter { $0.contains("Fan") || $0.contains("die temperature") }
-        let mine = fans.map { "\(Int($0.actual))" }.joined(separator: " / ")
-        check = lines.isEmpty ? "powermetrics не повернув даних" :
-            "macOS: " + lines.joined(separator: "; ") + "\nАпка: CPU \(Int(cpuMax)) °C, вентилятори \(mine) об/хв"
+        let script = "do shell script \"/usr/bin/powermetrics --samplers smc -n 1 -i 1000\" with administrator privileges"
+        let output = NSAppleScript(source: script)?.executeAndReturnError(&error).stringValue ?? ""
+        if let error {
+            check = "Не вдалося запустити powermetrics: \(error[NSAppleScript.errorMessage] ?? error)"
+            recordDiagnosticEvent("Помилка незалежної перевірки powermetrics")
+            return
+        }
+        guard let system = FanControlCore.parsePowermetrics(output) else {
+            check = "macOS не повернула розпізнаваних SMC-даних. Вивід: \(output.prefix(1200))"
+            return
+        }
+
+        let appCPU = cpuMax
+        var lines = ["macOS powermetrics:"]
+        if let value = system.cpuDieTemperature { lines.append("CPU die: \(String(format: "%.2f", value)) °C") }
+        if let value = system.gpuDieTemperature { lines.append("GPU die: \(String(format: "%.2f", value)) °C") }
+        if !system.fanRPM.isEmpty {
+            lines.append("Fan RPM: " + system.fanRPM.map { String(format: "%.0f", $0) }.joined(separator: " / "))
+        }
+
+        lines.append("FanControl, пряме читання AppleSMC:")
+        let cpuKeys = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
+        let cpuValues = cpuKeys.compactMap { key in
+            temps[key].map { "\(key)=\(String(format: "%.2f", $0))°C" }
+        }
+        lines.append("CPU max(TC*): \(appCPU > 0 ? String(format: "%.2f °C", appCPU) : "немає даних")")
+        lines.append(cpuValues.isEmpty ? "CPU SMC keys: немає даних" : cpuValues.joined(separator: ", "))
+        let gpuKeys = ["TG0P", "TG0D", "TGDD"]
+        let gpuValues = gpuKeys.compactMap { key in
+            temps[key].map { "\(key)=\(String(format: "%.2f", $0))°C" }
+        }
+        lines.append(gpuValues.isEmpty ? "GPU SMC keys: немає даних" : "GPU SMC: " + gpuValues.joined(separator: ", "))
+        lines.append("Fans F#Ac: " + (fans.isEmpty ? "немає даних" : fans.map {
+            $0.actualValid ? String(format: "F%d=%.0f", $0.id, $0.actual) : "F\($0.id)=немає даних"
+        }.joined(separator: " / ")) + " RPM")
+
+        if let systemCPU = system.cpuDieTemperature, appCPU > 0 {
+            lines.append("Різниця CPU (app max TC* мінус system die): \(String(format: "%+.2f °C", appCPU - systemCPU))")
+            lines.append("Примітка: TC* та CPU die можуть бути різними фізичними точками вимірювання.")
+        }
+        if system.fanRPM.count == fans.count, !system.fanRPM.isEmpty, fans.allSatisfy({ $0.actualValid }) {
+            let deltas = zip(fans.map { $0.actual }, system.fanRPM).map { String(format: "%+.0f", $0 - $1) }
+            lines.append("Різниця RPM за порядком: " + deltas.joined(separator: " / ") + " (відповідність вентиляторів ще треба підтвердити)")
+        } else {
+            lines.append("Кількість/доступність RPM не дозволяє надійно зіставити значення: powermetrics=\(system.fanRPM.count), FanControl=\(fans.filter { $0.actualValid }.count) доступних із \(fans.count).")
+        }
+        check = lines.joined(separator: "\n")
+        recordDiagnosticEvent("Незалежну перевірку powermetrics завершено")
     }
 
     var cpuMax: Double { temps.filter { $0.key.hasPrefix("TC") && $0.value < 120 }.values.max() ?? 0 }
 
     func apply(ramp: Bool = false) {
         guard settings.count == fans.count, !sleeping else { return }
+
+        // Without a trustworthy CPU temperature, never keep a forced fan speed.
+        guard cpuMax > 5, cpuMax < 120 else {
+            let safe = fans.map { _ in 0.0 }
+            for i in fans.indices { fans[i].target = 0 }
+            send(safe)
+            return
+        }
+
         var out: [Double] = []
-        for f in fans {
-            let s = settings[f.id]
-            var target = s.rpm
-            if s.mode == 2 {
-                guard let t = temps[s.sensor] else { out.append(0); continue }
-                target = f.min + interpolate(t, s.curve) / 100 * (f.max - f.min)
-                // плавно: швидше вгору, повільніше вниз
-                if ramp {
-                    let old = last[f.id] ?? f.actual
-                    target = Swift.min(Swift.max(target, old - 200), old + 600)
-                    last[f.id] = target
-                } else { target = last[f.id] ?? f.actual }
+        for fan in fans {
+            let setting = settings[fan.id]
+            guard fan.limitsValid, fan.actualValid else {
+                out.append(0)
+                continue
             }
-            out.append(s.mode == 0 || cpuMax >= 95 ? 0 : Swift.min(Swift.max(target, f.min), f.max))
+            guard var target = FanControlCore.targetRPM(
+                setting: setting,
+                minimum: fan.min,
+                maximum: fan.max,
+                sensorTemperature: temps[setting.sensor]
+            ) else {
+                out.append(0)
+                continue
+            }
+
+            if setting.mode == 2 {
+                if ramp {
+                    let old = last[fan.id] ?? fan.actual
+                    target = Swift.min(Swift.max(target, old - 200), old + 600)
+                    last[fan.id] = target
+                } else {
+                    target = last[fan.id] ?? fan.actual
+                }
+            }
+            out.append(cpuMax >= 95 ? 0 : Swift.min(Swift.max(target, fan.min), fan.max))
         }
         for i in fans.indices { fans[i].target = out[i] }
         send(out)
     }
     private func send(_ rpm: [Double]) {
+        #if FANCONTROL_TESTING
+        // The test GUI has its own command file and helper. Never compete with production v1.3.
+        guard FileManager.default.fileExists(atPath: helperPath) else { return }
+        guard !productionHelperIsLoaded() else {
+            message = "Тестове керування заблоковане: системний helper стабільної версії ще завантажений."
+            return
+        }
+        #endif
         let data = try? JSONEncoder().encode(Command(time: Date().timeIntervalSince1970, rpm: rpm))
-        do { try data?.write(to: URL(fileURLWithPath: commandPath), options: .atomic) }
-        catch { message = "Сервіс не встановлено. Запустіть bash build.sh" }
+        do {
+            try FileManager.default.createDirectory(
+                at: URL(fileURLWithPath: supportDir),
+                withIntermediateDirectories: true
+            )
+            try data?.write(to: URL(fileURLWithPath: commandPath), options: .atomic)
+        } catch {
+            message = "Не вдалося записати команду вентиляторам: \(error.localizedDescription)"
+        }
     }
     func restoreAuto() { send(fans.map { _ in 0 }) }
 }
 
 // MARK: - Інтерфейс
 
-// Темна палітра з холодними блакитними, бірюзовими та фіолетовими акцентами
+// Палітра «алюміній і повітря»: графіт, холодний блакитний, тепло лише для нагріву
 let bg = Color(red: 0.045, green: 0.060, blue: 0.105)
 let panel = Color(red: 0.090, green: 0.115, blue: 0.175)
 let panelRaised = Color(red: 0.125, green: 0.155, blue: 0.225)
@@ -338,6 +636,8 @@ struct Options: View {
     let m: Model
     @AppStorage("autoPower") private var autoPower = false
     @State private var login = FileManager.default.fileExists(atPath: agentURL.path)
+    @State private var loginStatus = ""
+    @State private var revertingLoginToggle = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -356,25 +656,71 @@ struct Options: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .onChange(of: login) { enabled in setLogin(enabled) }
+            if !loginStatus.isEmpty {
+                Text(loginStatus).font(.caption).foregroundStyle(loginStatus.hasPrefix("Не вдалося") ? .orange : .secondary)
+            }
         }
         .padding(18)
-        .background(LinearGradient(colors: [panel, air.opacity(0.075)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .stroke(air.opacity(0.16), lineWidth: 1))
+        .background(LinearGradient(colors: [panel, air.opacity(0.075)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(air.opacity(0.16), lineWidth: 1))
+        .onChange(of: login) { _, enabled in
+            if revertingLoginToggle {
+                revertingLoginToggle = false
+                return
+            }
+            if let error = setLogin(enabled) {
+                revertingLoginToggle = true
+                login = !enabled
+                loginStatus = "Не вдалося змінити автозапуск: \(error)"
+            } else {
+                loginStatus = enabled ? "Автозапуск увімкнено." : "Автозапуск вимкнено."
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func settingRow<Content: View>(_ title: String, subtitle: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.headline)
+            Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            content()
+        }
     }
 }
-let agentURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/local.fancontrol.plist")
-func setLogin(_ on: Bool) {
-    guard on else { try? FileManager.default.removeItem(at: agentURL); return }
-    try? FileManager.default.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let plist: NSDictionary = ["Label": "local.fancontrol", "RunAtLoad": true, "AbandonProcessGroup": true, "ProgramArguments": [Bundle.main.executablePath!]]
-    plist.write(to: agentURL, atomically: true)
+let agentURL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/LaunchAgents/\(agentLabel).plist")
+func setLogin(_ on: Bool) -> String? {
+    do {
+        if !on {
+            if FileManager.default.fileExists(atPath: agentURL.path) {
+                try FileManager.default.removeItem(at: agentURL)
+            }
+            return nil
+        }
+        try FileManager.default.createDirectory(
+            at: agentURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        guard let executable = Bundle.main.executablePath else {
+            return "Не знайдено виконуваний файл програми."
+        }
+        let plist: NSDictionary = [
+            "Label": agentLabel,
+            "RunAtLoad": true,
+            "AbandonProcessGroup": true,
+            "ProgramArguments": [executable]
+        ]
+        guard plist.write(to: agentURL, atomically: true) else {
+            return "macOS не змогла записати LaunchAgent."
+        }
+        return nil
+    } catch {
+        return error.localizedDescription
+    }
 }
 
-let sourceVersion = "1.3"
+let sourceVersion = "1.4"
 let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? sourceVersion
 
 private struct GitHubRelease: Decodable {
@@ -496,11 +842,11 @@ final class Updater: ObservableObject {
         let extraction = cache.appendingPathComponent("extracted-\(UUID().uuidString)", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: extraction, withIntermediateDirectories: true)
-            try run("/usr/bin/ditto", ["-x", "-k", zipURL.path, extraction.path])
+            _ = try run("/usr/bin/ditto", ["-x", "-k", zipURL.path, extraction.path])
             let appURL = extraction.appendingPathComponent("FanControl.app", isDirectory: true)
             guard FileManager.default.fileExists(atPath: appURL.appendingPathComponent("Contents/MacOS/FanControl").path),
                   let bundle = Bundle(url: appURL),
-                  bundle.bundleIdentifier == "local.fancontrol",
+                  bundle.bundleIdentifier == appBundleIdentifier,
                   bundle.infoDictionary?["CFBundleShortVersionString"] as? String == version else {
                 throw UpdateError.invalidBundle
             }
@@ -556,7 +902,7 @@ final class Updater: ObservableObject {
                         relaunch.arguments = [
                             "/bin/sh", "-c",
                             "old_pid=\"$1\"; app_path=\"$2\"; while /bin/kill -0 \"$old_pid\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$app_path\"",
-                            "FanControl-relauncher", String(oldPID), "/Applications/FanControl.app"
+                            "FanControl-relauncher", String(oldPID), "/Applications/\(appDisplayName).app"
                         ]
                         relaunch.standardOutput = FileHandle.nullDevice
                         relaunch.standardError = FileHandle.nullDevice
@@ -614,10 +960,99 @@ private enum UpdateError: LocalizedError {
     }
 }
 
+struct DiagnosticReportCard: View {
+    @ObservedObject var m: Model
+    @State private var tokenInput = ""
+    @State private var tokenSaved = GitHubReportTokenStore.hasToken
+    @State private var uploading = false
+    @State private var status = ""
+    @State private var uploadedURL: URL?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("Діагностика").font(.headline)
+                Spacer()
+                Text(tokenSaved ? "GitHub підключено" : "Потрібне підключення")
+                    .font(.caption).foregroundColor(tokenSaved ? .green : .orange)
+            }
+            if !tokenSaved {
+                SecureField("Fine-grained token (github_pat_…)", text: $tokenInput)
+                    .textFieldStyle(.roundedBorder)
+                Button("Зберегти токен у Keychain") {
+                    do {
+                        try GitHubReportTokenStore.save(tokenInput)
+                        tokenInput = ""
+                        tokenSaved = true
+                        status = "Токен збережено в macOS Keychain."
+                    } catch {
+                        status = error.localizedDescription
+                    }
+                }
+                .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Link("Створити Fine-grained token на GitHub",
+                     destination: URL(string: "https://github.com/settings/personal-access-tokens/new")!)
+                Text("Доступ лише до FanControl-Reports: Contents = Read and write. Інші репозиторії не вибирай.")
+                    .font(.caption).foregroundColor(.secondary)
+            } else {
+                Text("Токен зберігається лише в macOS Keychain. У звіт він не потрапляє.")
+                    .font(.caption).foregroundColor(.secondary)
+                Button("Замінити токен") {
+                    tokenSaved = false
+                    tokenInput = ""
+                    status = "Введи новий Fine-grained token. Старий буде замінено після збереження."
+                }
+            }
+            Button(uploading ? "Надсилаю звіт…" : "Створити звіт і відправити на GitHub") {
+                uploadReport()
+            }
+            .disabled(uploading || !tokenSaved)
+            if uploading { ProgressView().controlSize(.small) }
+            if !status.isEmpty {
+                Text(status).font(.caption).textSelection(.enabled)
+            }
+            if let uploadedURL {
+                Link("Відкрити звіт у приватному GitHub", destination: uploadedURL)
+                    .font(.caption)
+            }
+            Text("Надсилаються показники FanControl, стани читання SMC, налаштування та останні події. Серійні номери, ім'я Mac, домашні шляхи й токени не збираються.")
+                .font(.caption2).foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
+    }
+
+    private func uploadReport() {
+        guard !uploading else { return }
+        do {
+            let report = try m.makeDiagnosticReportData()
+            uploading = true
+            status = "Формую та надсилаю діагностичний звіт…"
+            uploadedURL = nil
+            GitHubReportUploader.upload(report) { result in
+                uploading = false
+                switch result {
+                case .success(let url):
+                    uploadedURL = url
+                    status = "Звіт успішно завантажено до приватного репозиторію."
+                case .failure(let error):
+                    status = "Не вдалося надіслати звіт: \(error.localizedDescription)"
+                }
+            }
+        } catch {
+            status = "Не вдалося сформувати звіт: \(error.localizedDescription)"
+        }
+    }
+}
+
 struct UpdateCard: View {
     @StateObject private var updater = Updater()
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if isTestBuild {
+                Text("Оновлення вимкнені для ізольованої тестової збірки.")
+                    .font(.callout).foregroundColor(.secondary)
+            } else {
             HStack {
                 Text("Оновлення").font(.headline)
                 Spacer()
@@ -633,6 +1068,7 @@ struct UpdateCard: View {
             if updater.busy { ProgressView().controlSize(.small) }
             Text(updater.status.isEmpty ? "Оновлення надходять із GitHub Releases." : updater.status)
                 .font(.callout).textSelection(.enabled)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
@@ -661,7 +1097,7 @@ private enum FanControlPage: String, CaseIterable, Identifiable {
         case .overview: return "Стан системи в реальному часі"
         case .cooling: return "Швидкість і профілі охолодження"
         case .sensors: return "Температури, які читає AppleSMC"
-        case .diagnostics: return "Перевірка датчиків і системи"
+        case .diagnostics: return "Перевірка та звіт про роботу"
         case .settings: return "Поведінка FanControl і macOS"
         }
     }
@@ -673,8 +1109,75 @@ struct ContentView: View {
     @State private var selection: FanControlPage? = .overview
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
+        NavigationSplitView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(LinearGradient(colors: [air.opacity(0.28), violet.opacity(0.30), mint.opacity(0.16)],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(air.opacity(0.34), lineWidth: 1))
+                        Image(systemName: "fan").font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(LinearGradient(colors: [air, mint], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    }
+                    .frame(width: 42, height: 42)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("FanControl").font(.headline)
+                        Text("Intel Mac · v\(appVersion)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                VStack(spacing: 7) {
+                    ForEach(FanControlPage.allCases) { page in
+                        let selected = currentPage == page
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) { selection = page }
+                        } label: {
+                            HStack(spacing: 11) {
+                                Image(systemName: page.symbol)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(selected ? air : Color.white.opacity(0.62))
+                                    .frame(width: 22)
+                                Text(page.rawValue)
+                                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? .white : Color.white.opacity(0.76))
+                                Spacer(minLength: 4)
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 2).fill(air).frame(width: 3, height: 19)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 11)
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(LinearGradient(colors: [air.opacity(0.22), violet.opacity(0.15)],
+                                                             startPoint: .leading, endPoint: .trailing))
+                                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(air.opacity(0.26), lineWidth: 1))
+                                }
+                            }
+                            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 8)
+                Spacer(minLength: 4)
+                HStack(spacing: 8) {
+                    Circle().fill(m.cpuMax <= 5 ? Color.white.opacity(0.30) : m.cpuMax >= 90 ? rose : mint)
+                        .frame(width: 8, height: 8)
+                    Text(m.cpuMax > 5 ? "Датчики активні" : "Очікування датчиків")
+                        .font(.caption).foregroundStyle(Color.white.opacity(0.58))
+                }
+                .padding(.horizontal, 10)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
+            .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 250)
+            .background(LinearGradient(colors: [Color(red: 0.045, green: 0.065, blue: 0.12), Color(red: 0.10, green: 0.075, blue: 0.18), Color(red: 0.055, green: 0.12, blue: 0.17)], startPoint: .topLeading, endPoint: .bottomTrailing))
+        } detail: {
             Group {
                 if currentPage == .overview {
                     VStack(alignment: .leading, spacing: 18) {
@@ -708,83 +1211,13 @@ struct ContentView: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(LinearGradient(colors: [bg, Color(red: 0.10, green: 0.08, blue: 0.19)],
                                        startPoint: .topLeading, endPoint: .bottomTrailing))
         }
+        .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 860, minHeight: 640)
         .tint(air)
         .preferredColorScheme(.dark)
-    }
-
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(LinearGradient(colors: [air.opacity(0.28), violet.opacity(0.30), mint.opacity(0.16)],
-                                             startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(air.opacity(0.34), lineWidth: 1))
-                    Image(systemName: "fan").font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(LinearGradient(colors: [air, mint], startPoint: .topLeading, endPoint: .bottomTrailing))
-                }
-                .frame(width: 42, height: 42)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("FanControl").font(.headline)
-                    Text("Intel Mac · v\(appVersion)").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            VStack(spacing: 7) {
-                ForEach(FanControlPage.allCases) { page in
-                    let selected = currentPage == page
-                    Button {
-                        withAnimation(.easeOut(duration: 0.16)) { selection = page }
-                    } label: {
-                        HStack(spacing: 11) {
-                            Image(systemName: page.symbol)
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(selected ? air : Color.white.opacity(0.62))
-                                .frame(width: 22)
-                            Text(page.rawValue)
-                                .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? .white : Color.white.opacity(0.76))
-                            Spacer(minLength: 4)
-                            if selected {
-                                RoundedRectangle(cornerRadius: 2).fill(air).frame(width: 3, height: 19)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 11)
-                        .background {
-                            if selected {
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(LinearGradient(colors: [air.opacity(0.22), violet.opacity(0.15)],
-                                                         startPoint: .leading, endPoint: .trailing))
-                                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(air.opacity(0.26), lineWidth: 1))
-                            }
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.top, 8)
-            Spacer(minLength: 4)
-            HStack(spacing: 8) {
-                Circle().fill(m.cpuMax <= 5 ? Color.white.opacity(0.30) : m.cpuMax >= 90 ? rose : mint)
-                    .frame(width: 8, height: 8)
-                Text(m.cpuMax > 5 ? "Датчики активні" : "Очікування датчиків")
-                    .font(.caption).foregroundStyle(Color.white.opacity(0.58))
-            }
-            .padding(.horizontal, 10)
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 20)
-        .padding(.bottom, 16)
-        .frame(width: 225)
-        .background(LinearGradient(colors: [Color(red: 0.045, green: 0.065, blue: 0.12), Color(red: 0.10, green: 0.075, blue: 0.18), Color(red: 0.055, green: 0.12, blue: 0.17)], startPoint: .topLeading, endPoint: .bottomTrailing))
     }
 
     private var currentPage: FanControlPage { selection ?? .overview }
@@ -851,19 +1284,11 @@ struct ContentView: View {
         }
     }
 
-    private func fanRPMValid(_ fan: Fan) -> Bool {
-        fan.actual > 0 && fan.actual <= 20000
-    }
-
-    private func fanLimitsValid(_ fan: Fan) -> Bool {
-        fan.min >= 0 && fan.max > fan.min && fan.max <= 30000
-    }
-
     private var healthChecks: [(String, String, Bool)] {
         let cpuOK = m.cpuMax > 5 && m.cpuMax < 90
         let smcOK = !m.fans.isEmpty || !m.temps.isEmpty
-        let rpmOK = !m.fans.isEmpty && m.fans.allSatisfy { fanRPMValid($0) }
-        let limitsOK = !m.fans.isEmpty && m.fans.allSatisfy { fanLimitsValid($0) }
+        let rpmOK = !m.fans.isEmpty && m.fans.allSatisfy { $0.actualValid && $0.actual >= 0 && $0.actual <= 20000 }
+        let limitsOK = !m.fans.isEmpty && m.fans.allSatisfy { $0.limitsValid && $0.max > $0.min }
         return [
             ("Зв'язок з AppleSMC", smcOK ? "Активний" : "Немає зв'язку", smcOK),
             ("Температура CPU", cpuOK ? "Нижче 90 °C" : (m.cpuMax > 5 ? "Висока температура" : "Немає даних"), cpuOK),
@@ -970,6 +1395,7 @@ struct ContentView: View {
                 }
             }
             .card()
+            DiagnosticReportCard(m: m)
             UpdateCard()
         }
     }
@@ -1063,7 +1489,7 @@ struct ContentView: View {
                 .background(air.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
             VStack(alignment: .leading, spacing: 3) {
                 Text("Вентилятор \(fan.id + 1)").font(.subheadline.weight(.semibold))
-                Text(fanRPMValid(fan) ? "\(Int(fan.actual)) RPM" : "Немає показників RPM")
+                Text(fan.actualValid ? "\(Int(fan.actual)) RPM" : "Немає показників RPM")
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
             Spacer()
@@ -1100,7 +1526,7 @@ struct ContentView: View {
                 ZStack {
                     Circle().stroke(Color.white.opacity(0.07), lineWidth: 8)
                     Circle()
-                        .trim(from: 0, to: CGFloat(fanRPMValid(fan) ? Swift.min(fan.actual / Swift.max(fan.max, 1), 1) : 0))
+                        .trim(from: 0, to: CGFloat(fan.actualValid ? Swift.min(fan.actual / Swift.max(fan.max, 1), 1) : 0))
                         .stroke(AngularGradient(colors: [air.opacity(0.3), air], center: .center),
                                 style: StrokeStyle(lineWidth: 8, lineCap: .round))
                         .rotationEffect(.degrees(-90))
@@ -1111,7 +1537,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("ВЕНТИЛЯТОР \(fan.id + 1)")
                         .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Text(fanRPMValid(fan) ? "\(Int(fan.actual))" : "—")
+                    Text(fan.actualValid ? "\(Int(fan.actual))" : "—")
                         .font(.system(size: 34, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                     Text("об/хв").font(.caption).foregroundStyle(.secondary)
@@ -1126,38 +1552,44 @@ struct ContentView: View {
                 }
             }
             Divider().overlay(Color.white.opacity(0.08))
-            Picker("Режим", selection: setting.mode) {
-                Text("Авто").tag(0)
-                Text("Фіксовані").tag(1)
-                Text("За датчиком").tag(2)
-            }
-            .pickerStyle(.segmented)
-            if setting.wrappedValue.mode == 1 {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Цільова швидкість").font(.subheadline)
-                        Spacer()
-                        Text("\(Int(setting.wrappedValue.rpm)) RPM")
-                            .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                            .foregroundStyle(air).monospacedDigit()
-                    }
-                    Slider(value: setting.rpm, in: fan.min...Swift.max(fan.max, fan.min + 1))
-                    HStack {
-                        Text("\(Int(fan.min)) RPM")
-                        Spacer()
-                        Text("\(Int(fan.max)) RPM")
-                    }.font(.caption2).foregroundStyle(.tertiary)
+            if fan.limitsValid && fan.actualValid {
+                Picker("Режим", selection: setting.mode) {
+                    Text("Авто").tag(0)
+                    Text("Фіксовані").tag(1)
+                    Text("За датчиком").tag(2)
                 }
-            }
-            if setting.wrappedValue.mode == 2 {
-                VStack(alignment: .leading, spacing: 10) {
-                    Picker("Датчик", selection: setting.sensor) {
-                        ForEach(m.keys, id: \.self) { key in
-                            Text(key == "CPU" ? label(key) : "\(label(key)) · \(key)").tag(key)
+                .pickerStyle(.segmented)
+                if setting.wrappedValue.mode == 1 {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Цільова швидкість").font(.subheadline)
+                            Spacer()
+                            Text("\(Int(setting.wrappedValue.rpm)) RPM")
+                                .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                                .foregroundStyle(air).monospacedDigit()
                         }
+                        Slider(value: setting.rpm, in: fan.min...Swift.max(fan.max, fan.min + 1))
+                        HStack {
+                            Text("\(Int(fan.min)) RPM")
+                            Spacer()
+                            Text("\(Int(fan.max)) RPM")
+                        }.font(.caption2).foregroundStyle(.tertiary)
                     }
-                    CurveEditor(values: setting.curve)
                 }
+                if setting.wrappedValue.mode == 2 {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Picker("Датчик", selection: setting.sensor) {
+                            ForEach(m.availableKeys, id: \.self) { key in
+                                Text(key == "CPU" ? label(key) : "\(label(key)) · \(key)").tag(key)
+                            }
+                        }
+                        CurveEditor(values: setting.curve)
+                    }
+                }
+            } else {
+                Label("Керування заблоковане: немає достовірних RPM або меж вентилятора.",
+                      systemImage: "lock.fill")
+                    .font(.caption).foregroundStyle(.orange)
             }
         }
         .padding(20)
@@ -1182,12 +1614,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let smc = SMC() else { print("SMC недоступний"); exit(1) }
         model = Model(smc)
 
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
-        window.title = "FanControl"
+        window.title = appDisplayName
         window.contentView = NSHostingView(rootView: ContentView(m: model, spin: spin))
         window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 860, height: 640)
         window.appearance = NSAppearance(named: .darkAqua)
         window.center()
 
@@ -1231,9 +1664,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func tick() {
         model.refresh()
-        let t = "\(Int(model.cpuMax))°"
+        let t = model.cpuMax > 5 ? "\(Int(model.cpuMax))°" : "—°"
         item.button?.title = " " + t
-        item.button?.toolTip = model.fans.map { "\(Int($0.actual)) об/хв" }.joined(separator: ", ")
+        item.button?.toolTip = model.fans.map {
+            $0.actualValid ? "\(Int($0.actual)) об/хв" : "F\($0.id)Ac: немає даних"
+        }.joined(separator: ", ")
     }
 
     // Швидкість анімації залежить від обертів; 0 об/хв означає, що значок стоїть
@@ -1263,33 +1698,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // Системний сервіс (root): виконує команди апки, без них повертає авторежим
 func runDaemon() -> Never {
+    #if FANCONTROL_TESTING
+    guard !productionHelperIsLoaded() else {
+        fputs("FanControl Test: production helper is loaded; refusing to control fans.\\n", stderr)
+        exit(78)
+    }
+    #endif
     guard let smc = SMC() else { exit(1) }
-    let count = Int(smc.read("FNum") ?? 0)
-    var forced = false
+    let fanCountValue = smc.read("FNum") ?? 0
+    let count = fanCountValue.isFinite && fanCountValue >= 0 && fanCountValue <= 8 ? Int(fanCountValue) : 0
     func set(_ rpm: [Double]) {
         for i in 0..<count {
-            let v = i < rpm.count ? rpm[i] : 0
-            if v > 0, let lo = smc.read("F\(i)Mn"), let hi = smc.read("F\(i)Mx") {
-                if smc.read("F\(i)Md") != nil { smc.write("F\(i)Md", 1) }
-                else { smc.write("FS! ", Double(Int(smc.read("FS! ") ?? 0) | 1 << i)) }
-                smc.write("F\(i)Tg", min(max(v, lo), hi)); forced = true
-            } else if forced {
-                if smc.read("F\(i)Md") != nil { smc.write("F\(i)Md", 0) }
-                else { smc.write("FS! ", Double(Int(smc.read("FS! ") ?? 0) & ~(1 << i))) }
+            let value = i < rpm.count ? rpm[i] : 0
+            if value.isFinite, value > 0,
+               let minimum = smc.read("F\(i)Mn"),
+               let maximum = smc.read("F\(i)Mx"),
+               let currentRPM = smc.read("F\(i)Ac"),
+               minimum.isFinite, maximum.isFinite, maximum >= minimum,
+               currentRPM.isFinite, currentRPM >= 0, currentRPM <= 20000 {
+                if smc.read("F\(i)Md") != nil {
+                    smc.write("F\(i)Md", 1)
+                } else if let state = smc.read("FS! ") {
+                    smc.write("FS! ", Double(Int(state) | (1 << i)))
+                }
+                smc.write("F\(i)Tg", min(max(value, minimum), maximum))
+            } else {
+                // Always clear forced mode, even after a daemon restart when local state is unknown.
+                if smc.read("F\(i)Md") != nil {
+                    smc.write("F\(i)Md", 0)
+                } else if let state = smc.read("FS! ") {
+                    smc.write("FS! ", Double(Int(state) & ~(1 << i)))
+                }
             }
         }
-        if !rpm.contains(where: { $0 > 0 }) { forced = false }
     }
     signal(SIGTERM, SIG_IGN)
     let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     term.setEventHandler { set([]); exit(0) }
     term.resume()
+    // A restarted helper cannot trust its previous in-memory forced-mode state.
+    set([])
     let timer = Timer(timeInterval: 1, repeats: true) { _ in
-        let hot = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"].compactMap { smc.read($0) }.contains { $0 >= 95 && $0 < 120 }
-        guard !hot, let data = FileManager.default.contents(atPath: commandPath),
-              let c = try? JSONDecoder().decode(Command.self, from: data),
-              abs(Date().timeIntervalSince1970 - c.time) < 10 else { set([]); return }
-        set(c.rpm)
+        #if FANCONTROL_TESTING
+        if productionHelperIsLoaded() {
+            set([])
+            fputs("FanControl Test: production helper appeared; returning fans to Auto and stopping.\\n", stderr)
+            exit(78)
+        }
+        #endif
+        let cpuReadings = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
+            .compactMap { smc.read($0) }
+            .filter { $0.isFinite && $0 > 5 && $0 < 120 }
+        guard !cpuReadings.isEmpty, !cpuReadings.contains(where: { $0 >= 95 }),
+              let data = FileManager.default.contents(atPath: commandPath),
+              let command = try? JSONDecoder().decode(Command.self, from: data),
+              command.time.isFinite,
+              abs(Date().timeIntervalSince1970 - command.time) < 10,
+              command.rpm.count == count,
+              command.rpm.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 20000 }) else {
+            set([])
+            return
+        }
+        set(command.rpm)
     }
     RunLoop.main.add(timer, forMode: .common)
     withExtendedLifetime(term) { RunLoop.main.run() }
@@ -1305,7 +1775,11 @@ func makeIcons(_ dir: String) {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
             let tile = NSBezierPath(roundedRect: NSRect(x: side * 0.08, y: side * 0.08, width: side * 0.84, height: side * 0.84), xRadius: side * 0.19, yRadius: side * 0.19)
-            NSGradient(starting: NSColor(red: 0.045, green: 0.065, blue: 0.12, alpha: 1), ending: NSColor(red: 0.10, green: 0.075, blue: 0.18, alpha: 1))!.draw(in: tile, angle: 90)
+            NSGradient(colors: [
+                NSColor(red: 0.035, green: 0.07, blue: 0.14, alpha: 1),
+                NSColor(red: 0.20, green: 0.13, blue: 0.34, alpha: 1),
+                NSColor(red: 0.07, green: 0.24, blue: 0.30, alpha: 1)
+            ])!.draw(in: tile, angle: 45)
             let c = NSPoint(x: side / 2, y: side / 2)
             NSColor(red: 0.28, green: 0.78, blue: 1.0, alpha: 1).setFill()
             for i in 0..<5 {
@@ -1328,6 +1802,8 @@ func makeIcons(_ dir: String) {
 }
 
 let args = CommandLine.arguments
+// Force this global initialization before the UI starts so diagnostic uptime is measured from app launch.
+let _ = appLaunchDate
 if args.contains("--daemon") { runDaemon() }
 if args.count > 2, args[1] == "--icon" { makeIcons(args[2]); exit(0) }
 if let id = Bundle.main.bundleIdentifier, NSRunningApplication.runningApplications(withBundleIdentifier: id).count > 1 { exit(0) }

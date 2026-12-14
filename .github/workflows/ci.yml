@@ -1,9 +1,23 @@
 name: FanControl build checks
 
 on:
+  push:
+    branches:
+      - feature/fancontrol-foundation-v1.4
+    paths:
+      - main.swift
+      - FanControlCore.swift
+      - Diagnostics.swift
+      - Tests/**
+      - build.sh
+      - version.txt
+      - .github/workflows/**
   pull_request:
     paths:
       - main.swift
+      - FanControlCore.swift
+      - Diagnostics.swift
+      - Tests/**
       - build.sh
       - version.txt
       - .github/workflows/**
@@ -28,5 +42,23 @@ jobs:
             exit 1
           fi
 
+      - name: Run fan control core tests
+        run: |
+          swiftc -O FanControlCore.swift Tests/FanControlCoreTests.swift -o /tmp/fancontrol-core-tests
+          /tmp/fancontrol-core-tests
+
       - name: Compile and package Intel build
         run: bash build.sh --package
+
+      - name: Compile and package isolated test build
+        run: bash build.sh --test-package
+
+      - name: Upload Intel packages for hardware validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: FanControl-1.4-Intel-validation
+          path: |
+            FanControl-macOS-Intel.zip
+            FanControl-macOS-Intel-Test.zip
+          if-no-files-found: error
+          retention-days: 14
