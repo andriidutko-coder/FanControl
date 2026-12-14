@@ -1714,10 +1714,9 @@ func runDaemon() -> Never {
         for i in 0..<8 {
             guard let minimum = smc.read("F\(i)Mn"),
                   let maximum = smc.read("F\(i)Mx"),
-                  let actual = smc.read("F\(i)Ac"),
-                  minimum.isFinite, maximum.isFinite, actual.isFinite,
+                  minimum.isFinite, maximum.isFinite,
                   minimum >= 0, maximum >= minimum,
-                  actual >= 0, actual <= 20000 else { break }
+                  smc.read("F\(i)Md") != nil || smc.read("FS! ") != nil else { break }
             detected += 1
         }
         let count = FanControlCore.resolvedFanCount(
