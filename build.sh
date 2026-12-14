@@ -158,7 +158,7 @@ cat > "$DAEMON_PLIST" << DAEMON
 <plist version="1.0"><dict>
 <key>Label</key><string>$HELPER_LABEL</string>
 <key>ProgramArguments</key><array><string>$HELPER</string><string>--daemon</string></array>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer>
 </dict></plist>
 DAEMON
 chown root:wheel "$DAEMON_PLIST"; chmod 644 "$DAEMON_PLIST"
@@ -221,7 +221,7 @@ sudo tee "$PLIST" >/dev/null << DAEMON
 <plist version="1.0"><dict>
 <key>Label</key><string>$HELPER_LABEL</string>
 <key>ProgramArguments</key><array><string>$HELPER</string><string>--daemon</string></array>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer>
 </dict></plist>
 DAEMON
 sudo chmod 644 "$PLIST"
