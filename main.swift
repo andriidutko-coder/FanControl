@@ -1700,68 +1700,149 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 func runDaemon() -> Never {
     #if FANCONTROL_TESTING
     guard !productionHelperIsLoaded() else {
-        fputs("FanControl Test: production helper is loaded; refusing to control fans.\\n", stderr)
+        fputs("FanControl Test: production helper is loaded; refusing to control fans.\n", stderr)
         exit(78)
     }
     #endif
     guard let smc = SMC() else { exit(1) }
-    let fanCountValue = smc.read("FNum") ?? 0
-    let count = fanCountValue.isFinite && fanCountValue >= 0 && fanCountValue <= 8 ? Int(fanCountValue) : 0
-    func set(_ rpm: [Double]) {
-        for i in 0..<count {
-            let value = i < rpm.count ? rpm[i] : 0
-            if value.isFinite, value > 0,
-               let minimum = smc.read("F\(i)Mn"),
-               let maximum = smc.read("F\(i)Mx"),
-               let currentRPM = smc.read("F\(i)Ac"),
-               minimum.isFinite, maximum.isFinite, maximum >= minimum,
-               currentRPM.isFinite, currentRPM >= 0, currentRPM <= 20000 {
-                if smc.read("F\(i)Md") != nil {
-                    smc.write("F\(i)Md", 1)
-                } else if let state = smc.read("FS! ") {
-                    smc.write("FS! ", Double(Int(state) | (1 << i)))
+
+    // Trust FNum only when it is a sane positive integer. Otherwise probe the
+    // contiguous fan-key prefix instead of silently treating the machine as fanless.
+    func currentFanIndices() -> [Int] {
+        let reported = smc.read("FNum")
+        var detected = 0
+        for i in 0..<8 {
+            guard let minimum = smc.read("F\(i)Mn"),
+                  let maximum = smc.read("F\(i)Mx"),
+                  let actual = smc.read("F\(i)Ac"),
+                  minimum.isFinite, maximum.isFinite, actual.isFinite,
+                  minimum >= 0, maximum >= minimum,
+                  actual >= 0, actual <= 20000 else { break }
+            detected += 1
+        }
+        let count = FanControlCore.resolvedFanCount(
+            reportedCount: reported,
+            detectedContiguousCount: detected,
+            maximumFans: 8
+        )
+        return Array(0..<count)
+    }
+
+    func setAuto(_ index: Int) -> Bool {
+        let modeKey = "F\(index)Md"
+        if smc.read(modeKey) != nil {
+            guard smc.write(modeKey, 0),
+                  let mode = smc.read(modeKey), mode.isFinite, mode == 0 else { return false }
+            return true
+        }
+        guard let state = smc.read("FS! "), state.isFinite,
+              state >= 0, state <= 255, state.rounded() == state else { return false }
+        let newState = Int(state) & ~(1 << index)
+        guard smc.write("FS! ", Double(newState)),
+              let verified = smc.read("FS! "), verified.isFinite,
+              verified >= 0, verified <= 255,
+              (Int(verified) & (1 << index)) == 0 else { return false }
+        return true
+    }
+
+    func setManual(_ index: Int, rpm: Double) -> Bool {
+        let minimumKey = "F\(index)Mn"
+        let maximumKey = "F\(index)Mx"
+        let actualKey = "F\(index)Ac"
+        let targetKey = "F\(index)Tg"
+        guard rpm.isFinite, rpm > 0,
+              let minimum = smc.read(minimumKey),
+              let maximum = smc.read(maximumKey),
+              let actual = smc.read(actualKey),
+              minimum.isFinite, maximum.isFinite, actual.isFinite,
+              minimum >= 0, maximum >= minimum,
+              actual >= 0, actual <= 20000 else { return false }
+
+        let modeKey = "F\(index)Md"
+        if smc.read(modeKey) != nil {
+            guard smc.write(modeKey, 1),
+                  let mode = smc.read(modeKey), mode.isFinite, mode == 1 else { return false }
+        } else {
+            guard let state = smc.read("FS! "), state.isFinite,
+                  state >= 0, state <= 255, state.rounded() == state else { return false }
+            let newState = Int(state) | (1 << index)
+            guard smc.write("FS! ", Double(newState)),
+                  let verified = smc.read("FS! "), verified.isFinite,
+                  verified >= 0, verified <= 255,
+                  (Int(verified) & (1 << index)) != 0 else { return false }
+        }
+
+        let target = min(max(rpm, minimum), maximum)
+        guard smc.write(targetKey, target),
+              let applied = smc.read(targetKey), applied.isFinite,
+              abs(applied - target) <= 2 else {
+            _ = setAuto(index)
+            return false
+        }
+        return true
+    }
+
+    func set(_ rpm: [Double], fanIndices: [Int]) -> Bool {
+        guard !fanIndices.isEmpty else { return false }
+        var allSucceeded = true
+        for (position, index) in fanIndices.enumerated() {
+            let value = position < rpm.count ? rpm[position] : 0
+            if value.isFinite, value > 0 {
+                if !setManual(index, rpm: value) {
+                    _ = setAuto(index)
+                    allSucceeded = false
                 }
-                smc.write("F\(i)Tg", min(max(value, minimum), maximum))
-            } else {
-                // Always clear forced mode, even after a daemon restart when local state is unknown.
-                if smc.read("F\(i)Md") != nil {
-                    smc.write("F\(i)Md", 0)
-                } else if let state = smc.read("FS! ") {
-                    smc.write("FS! ", Double(Int(state) & ~(1 << i)))
-                }
+            } else if !setAuto(index) {
+                allSucceeded = false
             }
         }
+        return allSucceeded
     }
+
     signal(SIGTERM, SIG_IGN)
     let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-    term.setEventHandler { set([]); exit(0) }
+    term.setEventHandler {
+        let indices = currentFanIndices()
+        _ = set([], fanIndices: indices)
+        exit(0)
+    }
     term.resume()
-    // A restarted helper cannot trust its previous in-memory forced-mode state.
-    set([])
+
+    // On launch, clear forced mode before accepting any GUI command.
+    _ = set([], fanIndices: currentFanIndices())
+
     let timer = Timer(timeInterval: 1, repeats: true) { _ in
         #if FANCONTROL_TESTING
         if productionHelperIsLoaded() {
-            set([])
-            fputs("FanControl Test: production helper appeared; returning fans to Auto and stopping.\\n", stderr)
+            _ = set([], fanIndices: currentFanIndices())
+            fputs("FanControl Test: production helper appeared; returning fans to Auto and stopping.\n", stderr)
             exit(78)
         }
         #endif
+
+        let fanIndices = currentFanIndices()
+        guard !fanIndices.isEmpty else {
+            fputs("FanControl helper: no valid fan inventory; manual control disabled.\n", stderr)
+            return
+        }
+
         // Keep every readable CPU value. Filtering out an extreme or non-finite
         // reading here could hide a thermal fault if another sensor remains valid.
         let cpuReadings = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"]
             .compactMap { smc.read($0) }
+
         guard let data = FileManager.default.contents(atPath: commandPath),
               let command = try? JSONDecoder().decode(Command.self, from: data),
               let acceptedRPM = FanControlCore.acceptedCommandRPM(
                 command,
                 now: Date().timeIntervalSince1970,
-                fanCount: count,
+                fanCount: fanIndices.count,
                 cpuReadings: cpuReadings
               ) else {
-            set([])
+            _ = set([], fanIndices: fanIndices)
             return
         }
-        set(acceptedRPM)
+        _ = set(acceptedRPM, fanIndices: fanIndices)
     }
     RunLoop.main.add(timer, forMode: .common)
     withExtendedLifetime(term) { RunLoop.main.run() }
