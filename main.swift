@@ -949,7 +949,7 @@ func setLogin(_ on: Bool) -> String? {
     }
 }
 
-let sourceVersion = "1.4"
+let sourceVersion = "1.5"
 let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? sourceVersion
 
 private struct GitHubRelease: Decodable {
