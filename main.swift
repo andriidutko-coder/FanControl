@@ -1874,7 +1874,7 @@ func runDaemon() -> Never {
     // instead of treating an immediate stale read as a rejected write.
     func helperLog(_ message: String) {
         let stamp = ISO8601DateFormatter().string(from: Date())
-        fputs("[\(stamp)] \(message)\\n", stderr)
+        fputs("[\(stamp)] \(message)\n", stderr)
     }
 
     func waitForSMCValue(_ key: String, expected: Double, tolerance: Double = 0.5) -> Bool {
