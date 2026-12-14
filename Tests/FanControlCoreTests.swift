@@ -179,12 +179,40 @@ struct FanControlCoreTests {
                "reject excessive RPM")
     }
 
+    static func testFanCountResolution() {
+        expect(FanControlCore.resolvedFanCount(reportedCount: 2, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "trust a valid reported fan count")
+        expect(FanControlCore.resolvedFanCount(reportedCount: nil, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "fall back when FNum is unavailable")
+        expect(FanControlCore.resolvedFanCount(reportedCount: .nan, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "fall back when FNum is NaN")
+        expect(FanControlCore.resolvedFanCount(reportedCount: 0, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "fall back when FNum is zero")
+        expect(FanControlCore.resolvedFanCount(reportedCount: 9, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "fall back when FNum exceeds supported maximum")
+        expect(FanControlCore.resolvedFanCount(reportedCount: 1.5, detectedContiguousCount: 2,
+                                                maximumFans: 8) == 2,
+               "fall back when FNum is fractional")
+        expect(FanControlCore.resolvedFanCount(reportedCount: nil, detectedContiguousCount: 0,
+                                                maximumFans: 8) == 0,
+               "do not invent fans when no contiguous inventory is found")
+        expect(FanControlCore.resolvedFanCount(reportedCount: nil, detectedContiguousCount: 9,
+                                                maximumFans: 8) == 0,
+               "reject invalid detected inventory")
+    }
+
     static func main() {
         testSettingsNormalization()
         testCurveInterpolation()
         testTargetRPM()
         testPowermetricsParser()
         testDaemonCommandValidation()
+        testFanCountResolution()
         print("FanControlCore: \(checks) checks passed")
     }
 }
