@@ -130,3 +130,19 @@ extension FanControlCore {
         return command.rpm
     }
 }
+
+extension FanControlCore {
+    // Use the reported count only when it is an integral, positive, bounded value.
+    // Otherwise fall back to a contiguous inventory discovered from actual SMC fan keys.
+    static func resolvedFanCount(reportedCount: Double?, detectedContiguousCount: Int,
+                                 maximumFans: Int) -> Int {
+        guard maximumFans > 0, maximumFans <= 8 else { return 0 }
+        if let reportedCount, reportedCount.isFinite,
+           reportedCount.rounded() == reportedCount,
+           reportedCount >= 1, reportedCount <= Double(maximumFans) {
+            return Int(reportedCount)
+        }
+        guard (0...maximumFans).contains(detectedContiguousCount) else { return 0 }
+        return detectedContiguousCount
+    }
+}
